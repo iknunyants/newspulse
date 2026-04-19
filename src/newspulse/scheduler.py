@@ -182,7 +182,12 @@ async def scrape_and_notify(repo: Repository, bot: Bot) -> None:
                 continue
             elif not is_tg and allowed is not None and article.source not in allowed:
                 continue
-            if not article_matches_keywords(article.title, article.summary, keywords):
+            if is_tg:
+                # Tg posts bypass the keyword gate — Gemini handles cross-language relevance.
+                # Drop near-empty posts (emoji-only reactions) to avoid wasted LLM calls.
+                if len((article.title or "") + " " + (article.summary or "")) < 30:
+                    continue
+            elif not article_matches_keywords(article.title, article.summary, keywords):
                 continue
             article_candidates.setdefault(article.id, {}).setdefault(
                 topic.user_id, []

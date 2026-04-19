@@ -9,17 +9,34 @@ from newspulse.gemini_client import get_client
 logger = logging.getLogger(__name__)
 
 
-async def generate_keywords(topic_text: str) -> list[str]:
-    """Use Gemini to generate search keywords for a topic."""
+_LANG_NAMES: dict[str, str] = {
+    "en": "English",
+    "hy": "Armenian (Հայերեն)",
+    "ru": "Russian (Русский)",
+    "ar": "Arabic (العربية)",
+    "fr": "French",
+    "de": "German",
+    "es": "Spanish",
+}
+
+
+async def generate_keywords(topic_text: str, languages: list[str] | None = None) -> list[str]:
+    """Use Gemini to generate search keywords for a topic.
+
+    Pass the user's selected language codes so the prompt produces keyword
+    variants in each language (e.g. Cyrillic for ru, Armenian script for hy).
+    """
+    langs = languages or ["en", "hy"]
+    lang_list = ", ".join(_LANG_NAMES.get(c, c) for c in langs)
     prompt = (
         f'Given the news monitoring topic: "{topic_text}"\n\n'
         "Generate a JSON array of 20-30 keywords and short phrases that would appear "
         "in relevant news articles. Include variations, abbreviations, related terms, "
         "and names of key people/places/organizations related to this topic.\n\n"
-        "IMPORTANT: Generate keywords in BOTH English AND Armenian (Հայերեն). "
-        "Roughly half should be English and half Armenian. "
-        "For proper nouns (people, places, organizations), include both the English "
-        "spelling and the Armenian script version.\n\n"
+        f"IMPORTANT: Generate keywords in ALL of the following languages: {lang_list}. "
+        "Distribute keywords roughly evenly across these languages. "
+        "For proper nouns (people, places, organizations), include the native-script "
+        "spelling in EVERY listed language.\n\n"
         "Be inclusive — it is better to cast a wide net.\n"
         "Return ONLY a valid JSON array of strings, no explanation."
     )

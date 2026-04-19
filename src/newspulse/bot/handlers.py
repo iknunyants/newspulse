@@ -309,7 +309,8 @@ async def _do_add_topic(
 
     await context.bot.send_message(chat_id, "⏳ Adding your topic…")
 
-    keywords = await generate_keywords(topic_text)
+    user_langs = await repo.get_user_languages(user.id)
+    keywords = await generate_keywords(topic_text, user_langs)
     topic = await repo.add_topic(user.id, topic_text, keywords)
 
     await context.bot.send_message(

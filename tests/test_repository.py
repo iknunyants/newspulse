@@ -453,3 +453,19 @@ async def test_delete_old_articles_cascades_digest_and_feedback(repo: Repository
     ) as cur:
         row = await cur.fetchone()
     assert row[0] == 0
+
+
+async def test_update_topic_keywords(repo: Repository):
+    user = await repo.get_or_create_user(999)
+    topic = await repo.add_topic(user.id, "Test topic", ["keyword1", "keyword2"])
+    assert topic.id is not None
+
+    new_kws = ["Armenia", "Армения", "Հայаstану", "Пашинян"]
+    await repo.update_topic_keywords(topic.id, new_kws)
+
+    topics = await repo.get_active_topics(user_id=user.id)
+    assert len(topics) == 1
+    import json
+    stored = json.loads(topics[0].keywords_json)
+    assert stored == new_kws
+

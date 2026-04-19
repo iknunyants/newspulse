@@ -187,6 +187,13 @@ class Repository:
             for r in rows
         ]
 
+    async def update_topic_keywords(self, topic_id: int, keywords: list[str]) -> None:
+        await self._conn.execute(
+            "UPDATE topics SET keywords_json = ? WHERE id = ?",
+            (json.dumps(keywords, ensure_ascii=False), topic_id),
+        )
+        await self._commit()
+
     async def deactivate_topic(self, topic_id: int, user_id: int) -> bool:
         result = await self._conn.execute(
             "UPDATE topics SET active = 0 WHERE id = ? AND user_id = ? AND active = 1",
