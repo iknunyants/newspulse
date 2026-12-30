@@ -4,14 +4,21 @@ import logging
 import feedparser
 import httpx
 
-from newspulse.scrapers.base import HEADERS, BaseScraper, ScrapedArticle, _fetch_article_content
+from newspulse.scrapers.base import (
+    HEADERS,
+    BaseScraper,
+    KnownUrls,
+    ScrapedArticle,
+    _fetch_article_content,
+    no_known_urls,
+)
 
 logger = logging.getLogger(__name__)
 
 RSS_FEEDS = [
     ("BBC World", "http://feeds.bbci.co.uk/news/world/rss.xml"),
     ("Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml"),
-    ("CivilNet", "https://www.civilnet.am/feed/"),
+    ("CivilNet", "https://www.civilnet.am/hy/rss"),
     ("1Lurer", "https://www.1lurer.am/hy/rss"),
     ("NEWS.am", "https://news.am/arm/rss/"),
     ("Azatutyun", "https://www.azatutyun.am/api/"),
@@ -22,8 +29,13 @@ RSS_FEEDS = [
 
 
 class RssScraper(BaseScraper):
-    def __init__(self, feeds: list[tuple[str, str]] = RSS_FEEDS) -> None:
+    def __init__(
+        self,
+        feeds: list[tuple[str, str]] = RSS_FEEDS,
+        known_urls: KnownUrls = no_known_urls,
+    ) -> None:
         self._feeds = feeds
+        self._known_urls = known_urls
 
     async def _scrape_feed(
         self, client: httpx.AsyncClient, source_name: str, feed_url: str
@@ -64,14 +76,20 @@ class RssScraper(BaseScraper):
             *[self._scrape_feed(client, name, url) for name, url in self._feeds],
             return_exceptions=True,
         )
-        for (_, feed_url), result in zip(self._feeds, results):
+        for (name, feed_url), result in zip(self._feeds, results):
             if isinstance(result, Exception):
                 logger.error("RSS feed %s failed: %s", feed_url, result)
                 continue
+            if not result:
+                logger.warning("RSS feed %s (%s) returned no articles.", feed_url, name)
             articles.extend(result)
 
-        # Fetch full article content for articles with no/short content (title-only feeds)
-        needs_content = [(i, a) for i, a in enumerate(articles) if len(a.content) < 50]
+        # Fetch full article content for new articles with no/short content (title-only feeds)
+        known = await self._known_urls([a.url for a in articles])
+        needs_content = [
+            (i, a) for i, a in enumerate(articles)
+            if len(a.content) < 50 and a.url not in known
+        ]
         if needs_content:
             fetched = await asyncio.gather(
                 *[_fetch_article_content(client, a.url) for _, a in needs_content],

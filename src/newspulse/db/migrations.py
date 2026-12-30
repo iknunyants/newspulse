@@ -157,6 +157,10 @@ async def init_db(conn: aiosqlite.Connection) -> None:
         "ALTER TABLE articles ADD COLUMN forwarded_from TEXT",
         "ALTER TABLE articles ADD COLUMN media_url TEXT",
         "ALTER TABLE articles ADD COLUMN content_hash TEXT",
+        # 1 = still has to be matched/delivered; retried every cycle until done
+        "ALTER TABLE articles ADD COLUMN needs_match INTEGER NOT NULL DEFAULT 0",
+        # 1 = deactivated because the user blocked the bot (not removed by the user)
+        "ALTER TABLE topics ADD COLUMN auto_deactivated INTEGER NOT NULL DEFAULT 0",
     ]:
         try:
             await conn.execute(col_sql)

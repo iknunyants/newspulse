@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 import httpx
@@ -60,6 +61,14 @@ async def _fetch_article_content(client: httpx.AsyncClient, url: str) -> str:
                 return text
 
     return ""
+
+
+# Given article URLs, returns those already stored (their pages need no re-download)
+KnownUrls = Callable[[list[str]], Awaitable[set[str]]]
+
+
+async def no_known_urls(urls: list[str]) -> set[str]:
+    return set()
 
 
 class BaseScraper(ABC):

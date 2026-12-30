@@ -14,8 +14,10 @@ from newspulse.scrapers.base import (
     _FETCH_SEMAPHORE,  # noqa: F401 — re-exported for tests/scripts
     HEADERS,
     BaseScraper,
+    KnownUrls,
     ScrapedArticle,
     _fetch_article_content,
+    no_known_urls,
 )
 
 logger = logging.getLogger(__name__)
@@ -26,6 +28,9 @@ class ArkaScraper(BaseScraper):
 
     BASE_URL = "https://arka.am"
     NEWS_URL = "https://arka.am/am/news/"
+
+    def __init__(self, known_urls: KnownUrls = no_known_urls) -> None:
+        self._known_urls = known_urls
 
     async def scrape(self, client: httpx.AsyncClient) -> list[ScrapedArticle]:
         try:
@@ -64,9 +69,13 @@ class ArkaScraper(BaseScraper):
 
             stubs.append((url, title, summary, published_at))
 
-        contents = await asyncio.gather(
-            *[_fetch_article_content(client, url) for url, _, _, _ in stubs]
-        )
+        # Pages of already stored articles don't need to be downloaded again
+        known = await self._known_urls([url for url, _, _, _ in stubs])
+
+        async def _content(url: str) -> str:
+            return "" if url in known else await _fetch_article_content(client, url)
+
+        contents = await asyncio.gather(*[_content(url) for url, _, _, _ in stubs])
 
         articles: list[ScrapedArticle] = []
         for (url, title, summary, published_at), content in zip(stubs, contents):
@@ -87,7 +96,10 @@ async def get_all_scrapers(repo: "Repository") -> list[BaseScraper]:
     from newspulse.scrapers.rss import RssScraper
     from newspulse.scrapers.telegram import TelegramChannelScraper
 
-    scrapers: list[BaseScraper] = [RssScraper(), ArkaScraper()]
+    scrapers: list[BaseScraper] = [
+        RssScraper(known_urls=repo.get_known_urls),
+        ArkaScraper(known_urls=repo.get_known_urls),
+    ]
     channels = await repo.get_active_telegram_channels()
     if channels:
         scrapers.append(TelegramChannelScraper(channels))

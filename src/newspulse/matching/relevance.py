@@ -2,23 +2,40 @@ import json
 import logging
 from typing import TYPE_CHECKING
 
-from google.genai import types
-
 from newspulse.config import settings
 from newspulse.db.models import Article
-from newspulse.gemini_client import get_client
+from newspulse.llm_client import LLMError, complete
 
 if TYPE_CHECKING:
     from newspulse.db.models import Topic
 
 logger = logging.getLogger(__name__)
 
+# How much of the article body is used for matching (keyword filter and LLM)
+MATCH_TEXT_CHARS = 1000
+
+
+class RelevanceUnavailable(Exception):
+    """The relevance check gave no answer; the article should be retried later.
+
+    outage is True when the API itself failed (quota, billing, network), so
+    further calls in the same cycle would be pointless.
+    """
+
+    def __init__(self, message: str, outage: bool) -> None:
+        super().__init__(message)
+        self.outage = outage
+
+
+def _as_unavailable(e: Exception) -> RelevanceUnavailable:
+    return RelevanceUnavailable(str(e), outage=isinstance(e, LLMError))
+
 
 async def batch_check_relevance(topic_text: str, articles: list[Article]) -> list[Article]:
     """
-    Ask Gemini whether each article is relevant to the topic.
+    Ask the LLM whether each article is relevant to the topic.
     Processes up to 10 articles per API call.
-    Returns the relevant articles.
+    Returns the relevant articles. Raises RelevanceUnavailable if there is no answer.
     """
     if not articles:
         return []
@@ -32,7 +49,7 @@ async def batch_check_relevance(topic_text: str, articles: list[Article]) -> lis
 
 async def _check_batch(topic_text: str, articles: list[Article]) -> list[Article]:
     numbered = "\n".join(
-        f'{idx + 1}. Title: "{a.title}" | Content: "{(a.content or a.summary)[:500]}"'
+        f'{idx + 1}. Title: "{a.title}" | Content: "{(a.content or a.summary)[:MATCH_TEXT_CHARS]}"'
         for idx, a in enumerate(articles)
     )
     prompt = (
@@ -43,14 +60,11 @@ async def _check_batch(topic_text: str, articles: list[Article]) -> list[Article
         f"{numbered}\n\n"
         f'Example output: ["yes", "no", "yes"]'
     )
-    client = get_client()
     try:
-        response = await client.aio.models.generate_content(
-            model=settings.gemini_model,
-            contents=prompt,
-            config=types.GenerateContentConfig(temperature=0.1, max_output_tokens=64),
+        text = await complete(
+            prompt, model=settings.llm_model, temperature=0.1, max_tokens=128
         )
-        text = response.text.strip()
+        text = text.strip()
         if text.startswith("```"):
             text = text.split("```")[1]
             if text.startswith("json"):
@@ -59,11 +73,9 @@ async def _check_batch(topic_text: str, articles: list[Article]) -> list[Article
         if isinstance(decisions, list) and len(decisions) == len(articles):
             return [a for a, d in zip(articles, decisions) if str(d).lower().strip() == "yes"]
     except Exception as e:
-        logger.error("Relevance check failed for topic %r: %s", topic_text, e)
-        # On error, return all candidates to avoid missing articles
-        return articles
+        raise _as_unavailable(e) from e
 
-    return articles
+    raise RelevanceUnavailable(f"unexpected answer: {text[:200]!r}", outage=False)
 
 
 async def batch_check_multi_topic_relevance(
@@ -72,7 +84,7 @@ async def batch_check_multi_topic_relevance(
     """Check one article against multiple topics in a single LLM call.
 
     Returns the subset of topics the article is relevant to.
-    Falls back to returning all topics on error (fail-open).
+    Raises RelevanceUnavailable if there is no answer.
     """
     if not topics:
         return []
@@ -83,7 +95,7 @@ async def batch_check_multi_topic_relevance(
     numbered = "\n".join(
         f'{i + 1}. "{t.topic_text}"' for i, t in enumerate(topics)
     )
-    snippet = (article.content or article.summary)[:500]
+    snippet = (article.content or article.summary)[:MATCH_TEXT_CHARS]
     article_text = f'Title: "{article.title}" | Content: "{snippet}"'
     prompt = (
         f"Article: {article_text}\n\n"
@@ -93,17 +105,14 @@ async def batch_check_multi_topic_relevance(
         f"{numbered}\n\n"
         f'Example output: ["yes", "no", "yes"]'
     )
-    client = get_client()
     try:
-        response = await client.aio.models.generate_content(
-            model=settings.gemini_model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                temperature=0.1,
-                max_output_tokens=len(topics) * 8,
-            ),
+        text = await complete(
+            prompt,
+            model=settings.llm_model,
+            temperature=0.1,
+            max_tokens=max(128, len(topics) * 8),
         )
-        text = response.text.strip()
+        text = text.strip()
         if text.startswith("```"):
             text = text.split("```")[1]
             if text.startswith("json"):
@@ -115,9 +124,6 @@ async def batch_check_multi_topic_relevance(
                 if str(d).lower().strip() == "yes"
             ]
     except Exception as e:
-        logger.error(
-            "Multi-topic relevance check failed for article %r: %s",
-            article.title, e,
-        )
-    # Fail-open: return all topics
-    return topics
+        raise _as_unavailable(e) from e
+
+    raise RelevanceUnavailable(f"unexpected answer: {text[:200]!r}", outage=False)

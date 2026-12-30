@@ -469,3 +469,21 @@ async def test_update_topic_keywords(repo: Repository):
     stored = json.loads(topics[0].keywords_json)
     assert stored == new_kws
 
+
+
+async def test_removed_topic_stays_removed_on_start(repo: Repository):
+    user = await repo.get_or_create_user(900)
+    removed = await repo.add_topic(user.id, "Removed", [])
+    await repo.add_topic(user.id, "Kept", [])
+    await repo.deactivate_topic(removed.id, user.id)
+    await repo.deactivate_all_topics(user.id)
+    assert await repo.reactivate_topics(user.id) == 1
+    assert [t.topic_text for t in await repo.get_active_topics(user.id)] == ["Kept"]
+
+
+async def test_removed_channel_can_be_added_again(repo: Repository):
+    user = await repo.get_or_create_user(901)
+    first = await repo.add_telegram_channel("foo", "Foo", user.id)
+    await repo.deactivate_telegram_channel("foo")
+    assert await repo.add_telegram_channel("foo", "Foo 2", user.id) == first
+    assert [c.title for c in await repo.get_active_telegram_channels()] == ["Foo 2"]

@@ -76,3 +76,31 @@ def test_format_notification_structure():
     assert "BBC World" in msg
     assert "Armenia" in msg
     assert "Read article" in msg
+
+
+def _unclosed_entities(text: str) -> list[str]:
+    """Bold/italic markers left open, following MarkdownV2 nesting rules."""
+    stack: list[str] = []
+    for c in re.sub(r"\\.|\]\([^)]*\)", "", text):
+        if c in "*_":
+            if stack and stack[-1] == c:
+                stack.pop()
+            else:
+                stack.append(c)
+    return stack
+
+
+def test_every_digest_part_has_balanced_formatting():
+    items = [
+        (f"Title_{i} *x*", "A summary.", "BBC", f"https://e.com/a_b/{i}", ["Topic"])
+        for i in range(100)
+    ]
+    parts = format_digest_parts(items)
+    assert len(parts) > 2
+    for part in parts:
+        assert _unclosed_entities(part) == []
+
+
+def test_long_armenian_text_fits_in_one_message():
+    msg = format_notification("Վերնագիր", "բառ " * 1500, "Hetq", "https://e.com", ["t"])
+    assert len(msg) < 4096

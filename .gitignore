@@ -11,3 +11,5 @@ data/
 .pytest_cache/
 .ruff_cache/
 CLAUDE.md
+
+assets/

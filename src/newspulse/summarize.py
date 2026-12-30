@@ -1,13 +1,11 @@
-"""LLM-based article summary generation using Gemini."""
+"""LLM-based article summary generation."""
 from __future__ import annotations
 
 import json
 import logging
 
-from google.genai import types
-
 from newspulse.config import settings
-from newspulse.gemini_client import get_client
+from newspulse.llm_client import complete
 
 logger = logging.getLogger(__name__)
 
@@ -43,14 +41,11 @@ async def _summarize_batch(articles: list[tuple[str, str]]) -> list[str]:
         f"{numbered}\n\n"
         f'Example output (2 articles): ["Summary of first article.", "Summary of second article."]'
     )
-    client = get_client()
     try:
-        response = await client.aio.models.generate_content(
-            model=settings.gemini_model,
-            contents=prompt,
-            config=types.GenerateContentConfig(temperature=0.2, max_output_tokens=512),
+        text = await complete(
+            prompt, model=settings.llm_model, temperature=0.2, max_tokens=512
         )
-        text = response.text.strip()
+        text = text.strip()
         if text.startswith("```"):
             text = text.split("```")[1]
             if text.startswith("json"):

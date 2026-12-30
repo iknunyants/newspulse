@@ -2,20 +2,28 @@ import asyncio
 import datetime
 import json
 import logging
+import re
+from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
+from enum import Enum
 
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.error import Forbidden, TelegramError
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
 from newspulse.config import settings
 from newspulse.db.models import Article, Topic
 from newspulse.db.repository import Repository
-from newspulse.formatting import format_digest_parts, format_notification
+from newspulse.formatting import format_digest_chunks, format_notification
 from newspulse.matching.keywords import article_matches_keywords
-from newspulse.matching.relevance import batch_check_multi_topic_relevance
+from newspulse.matching.relevance import (
+    MATCH_TEXT_CHARS,
+    RelevanceUnavailable,
+    batch_check_multi_topic_relevance,
+)
 from newspulse.scrapers import SOURCE_LANGUAGES
 from newspulse.scrapers.web import get_all_scrapers
 from newspulse.summarize import batch_generate_summaries
@@ -23,10 +31,56 @@ from newspulse.summarize import batch_generate_summaries
 logger = logging.getLogger(__name__)
 
 
+# Articles published longer ago than this are stored but not announced, so a feed
+# coming back after downtime doesn't flood users with old news.
+MAX_NEWS_AGE = datetime.timedelta(hours=24)
+# After a gap this long, articles whose date can't be parsed are treated as old too.
+LONG_SCRAPE_GAP = datetime.timedelta(hours=6)
+
+
+class SendResult(Enum):
+    SENT = "sent"
+    BLOCKED = "blocked"  # user blocked the bot
+    FAILED = "failed"  # temporary problem, worth retrying later
+
+
+async def _send(bot: Bot, telegram_id: int, text: str, **kwargs) -> SendResult:
+    """Send a MarkdownV2 message, waiting out rate limits."""
+    parse_mode: str | None = "MarkdownV2"
+    for _ in range(4):
+        try:
+            await bot.send_message(
+                chat_id=telegram_id, text=text, parse_mode=parse_mode, **kwargs
+            )
+            return SendResult.SENT
+        except RetryAfter as e:
+            wait = e.retry_after
+            if isinstance(wait, datetime.timedelta):
+                wait = wait.total_seconds()
+            if wait > 120:
+                logger.error("Rate limited for %ds sending to %d.", wait, telegram_id)
+                return SendResult.FAILED
+            await asyncio.sleep(wait + 1)
+        except Forbidden:
+            logger.warning("User %d blocked the bot.", telegram_id)
+            return SendResult.BLOCKED
+        except BadRequest as e:
+            logger.error("Telegram rejected a message to %d: %s", telegram_id, e)
+            if parse_mode is None:
+                # Retrying can't help; treat as done so it doesn't block the queue
+                return SendResult.SENT
+            parse_mode = None
+            text = re.sub(r"\\(.)", r"\1", text)
+        except TelegramError as e:
+            logger.error("Failed to send message to %d: %s", telegram_id, e)
+            return SendResult.FAILED
+    return SendResult.FAILED
+
+
 async def _send_notification(
     bot: Bot, telegram_id: int, topics: list[Topic], article: Article
-) -> bool:
-    """Send a single article notification. Returns False if user blocked the bot."""
+) -> SendResult:
+    """Send a single article notification."""
     source_display = (
         "@" + article.source[3:]
         if article.source.startswith("tg:")
@@ -44,21 +98,183 @@ async def _send_notification(
         InlineKeyboardButton("👍", callback_data=f"fb:1:{article.id}"),
         InlineKeyboardButton("👎", callback_data=f"fb:0:{article.id}"),
     ]])
-    try:
-        await bot.send_message(
-            chat_id=telegram_id,
-            text=text,
-            parse_mode="MarkdownV2",
-            disable_web_page_preview=False,
-            reply_markup=feedback_kb,
+    return await _send(
+        bot, telegram_id, text, disable_web_page_preview=False, reply_markup=feedback_kb
+    )
+
+
+def _is_old_news(published_at: str | None, gap: datetime.timedelta) -> bool:
+    """Whether an article is too old to announce, given the time since the last scrape."""
+    published = None
+    if published_at:
+        for parse in (datetime.datetime.fromisoformat, parsedate_to_datetime):
+            try:
+                published = parse(published_at)
+                break
+            except ValueError:
+                continue
+    if published is None:
+        return gap > LONG_SCRAPE_GAP
+    if published.tzinfo is None:
+        published = published.replace(tzinfo=datetime.timezone.utc)
+    return datetime.datetime.now(datetime.timezone.utc) - published > MAX_NEWS_AGE
+
+
+@dataclass
+class _UserPrefs:
+    telegram_id: int
+    languages: list[str]
+    sources: set[str] | None
+    digest: bool
+    topics: list[tuple[Topic, list[str]]] = field(default_factory=list)  # (topic, keywords)
+
+    def allows(self, article: Article) -> bool:
+        if article.source.startswith("tg:"):
+            # Channels need explicit opt-in and bypass the language filter
+            return self.sources is not None and article.source in self.sources
+        if SOURCE_LANGUAGES.get(article.source, "en") not in self.languages:
+            return False
+        return self.sources is None or article.source in self.sources
+
+    def candidate_topics(self, article: Article) -> list[Topic]:
+        text = article.content or article.summary
+        if article.source.startswith("tg:"):
+            # Channel posts bypass the keyword gate — the LLM handles cross-language
+            # relevance. Drop near-empty posts (emoji-only) to avoid wasted LLM calls.
+            if len(f"{article.title} {article.summary}") < 30:
+                return []
+            return [t for t, _ in self.topics]
+        return [
+            t for t, keywords in self.topics
+            if article_matches_keywords(article.title, text[:MATCH_TEXT_CHARS], keywords)
+        ]
+
+
+async def _load_user_prefs(repo: Repository) -> dict[int, _UserPrefs]:
+    users: dict[int, _UserPrefs] = {}
+    for topic in await repo.get_active_topics():
+        if topic.user_id not in users:
+            user = await repo.get_user_by_id(topic.user_id)
+            if user is None:
+                continue
+            users[user.id] = _UserPrefs(
+                telegram_id=user.telegram_id,
+                languages=json.loads(user.languages_json),
+                sources=set(json.loads(user.sources_json)) if user.sources_json else None,
+                digest=user.digest_mode,
+            )
+        users[topic.user_id].topics.append((topic, json.loads(topic.keywords_json)))
+    return users
+
+
+async def _match_and_deliver(repo: Repository, bot: Bot) -> None:
+    """Match pending articles to topics and deliver them.
+
+    An article stays pending (and is retried next cycle, for up to 24h) until every
+    user has been handled. If the relevance check is unavailable, articles are held
+    back rather than sent unfiltered.
+    """
+    articles = await repo.get_articles_to_match()
+    if not articles:
+        return
+    users = await _load_user_prefs(repo)
+    blocked: set[int] = set()
+    llm_down = False
+    held = 0
+
+    for article in articles:
+        done = True
+        delivered: set[int] = set()
+        dup_sources = (
+            await repo.find_duplicate_sources(article, settings.telegram_dedup_window_minutes)
+            if article.source.startswith("tg:")
+            else set()
         )
-        return True
-    except Forbidden:
-        logger.warning("User %d blocked the bot, skipping.", telegram_id)
-        return False
-    except TelegramError as e:
-        logger.error("Failed to send message to %d: %s", telegram_id, e)
-        return True  # Don't deactivate topics on generic errors
+
+        for user_id, prefs in users.items():
+            if user_id in blocked or not prefs.allows(article):
+                continue
+            topics = prefs.candidate_topics(article)
+            if not topics:
+                continue
+            # Already handled in an earlier cycle, via topics or forward-all
+            if await repo.is_article_forward_sent(user_id, article.id):
+                continue
+            if any([await repo.is_article_sent(article.id, t.id) for t in topics]):
+                delivered.add(user_id)
+                continue
+            # Same post already seen in another channel this user follows
+            if prefs.sources and dup_sources & prefs.sources:
+                continue
+            if llm_down:
+                done = False
+                continue
+
+            try:
+                relevant = await batch_check_multi_topic_relevance(article, topics)
+            except RelevanceUnavailable as e:
+                logger.error("Relevance check unavailable, holding articles back: %s", e)
+                llm_down = e.outage
+                done = False
+                continue
+            if not relevant:
+                continue
+            logger.info(
+                "Article %r: %d/%d topics relevant for user %d.",
+                article.title, len(relevant), len(topics), user_id,
+            )
+
+            # Generate summary once per article (not per topic)
+            if len(article.content) > 100 and not article.summary:
+                summaries = await batch_generate_summaries([(article.title, article.content)])
+                if summaries and summaries[0]:
+                    article.summary = summaries[0]
+                    await repo.update_article_summary(article.id, summaries[0])
+
+            if prefs.digest:
+                async with repo.batch():
+                    for t in relevant:
+                        await repo.queue_digest_article(user_id, article.id, t.id)
+                        await repo.mark_article_sent(article.id, t.id)
+                delivered.add(user_id)
+                continue
+
+            result = await _send_notification(bot, prefs.telegram_id, relevant, article)
+            if result is SendResult.SENT:
+                async with repo.batch():
+                    for t in relevant:
+                        await repo.mark_article_sent(article.id, t.id)
+                delivered.add(user_id)
+            elif result is SendResult.BLOCKED:
+                blocked.add(user_id)
+                await repo.deactivate_all_topics(user_id)
+            else:
+                done = False
+
+        # Raw-forward fan-out for Telegram channels
+        if article.source.startswith("tg:"):
+            channel = await repo.get_telegram_channel_by_username(article.source[3:])
+            forward_users = await repo.get_users_with_forward_all(channel.id) if channel else []
+            for user_id, telegram_id in forward_users:
+                if user_id in blocked or user_id in delivered:
+                    continue
+                if await repo.is_article_forward_sent(user_id, article.id):
+                    continue
+                result = await _send_notification(bot, telegram_id, [], article)
+                if result is SendResult.SENT:
+                    await repo.mark_article_forward_sent(user_id, article.id)
+                elif result is SendResult.BLOCKED:
+                    blocked.add(user_id)
+                else:
+                    done = False
+
+        if done:
+            await repo.mark_article_matched(article.id)
+        else:
+            held += 1
+
+    if held:
+        logger.warning("%d articles held back; will retry next cycle.", held)
 
 
 async def scrape_and_notify(repo: Repository, bot: Bot) -> None:
@@ -74,7 +290,7 @@ async def scrape_and_notify(repo: Repository, bot: Bot) -> None:
         )
 
     # 2. Store new articles; skip notification for sources being scraped for the first time
-    new_articles: list[Article] = []
+    new_count = 0
     for scraper, result in zip(scrapers, results):
         if isinstance(result, Exception):
             logger.error("Scraper %s raised: %s", scraper.__class__.__name__, result)
@@ -85,10 +301,16 @@ async def scrape_and_notify(repo: Repository, bot: Bot) -> None:
 
         # Determine sources present in this batch (usually one per scraper)
         sources_in_batch: set[str] = {sa.source for sa in scraped}
-        first_scrape_sources: set[str] = set()
+        gaps: dict[str, datetime.timedelta | None] = {}  # None = first scrape
         for source in sources_in_batch:
-            if await repo.get_last_scrape_time(source) is None:
-                first_scrape_sources.add(source)
+            last = await repo.get_last_scrape_time(source)
+            if last is not None:
+                last_dt = datetime.datetime.fromisoformat(last).replace(
+                    tzinfo=datetime.timezone.utc
+                )
+                gaps[source] = datetime.datetime.now(datetime.timezone.utc) - last_dt
+            else:
+                gaps[source] = None
                 logger.info(
                     "Source %r: first scrape — storing baseline, skipping notifications.", source
                 )
@@ -96,7 +318,9 @@ async def scrape_and_notify(repo: Repository, bot: Bot) -> None:
         async with repo.batch():
             for sa in scraped:
                 try:
-                    article, is_new = await repo.upsert_article(
+                    gap = gaps[sa.source]
+                    notify = gap is not None and not _is_old_news(sa.published_at, gap)
+                    _, is_new = await repo.upsert_article(
                         source=sa.source,
                         title=sa.title,
                         url=sa.url,
@@ -106,193 +330,22 @@ async def scrape_and_notify(repo: Repository, bot: Bot) -> None:
                         forwarded_from=sa.forwarded_from,
                         media_url=sa.media_url,
                         content_hash=sa.content_hash,
+                        needs_match=notify,
                     )
-                    if is_new and sa.source not in first_scrape_sources:
-                        if sa.content_hash and sa.source.startswith("tg:"):
-                            window = datetime.timedelta(
-                                minutes=settings.telegram_dedup_window_minutes
-                            )
-                            since = (
-                                datetime.datetime.utcnow() - window
-                            ).strftime("%Y-%m-%dT%H:%M:%S")
-                            dup = await repo.find_recent_article_by_content_hash(
-                                sa.content_hash, since, exclude_id=article.id
-                            )
-                            if dup:
-                                logger.debug(
-                                    "Dedup: %r matches content of %r, skipping notify",
-                                    article.url, dup.url,
-                                )
-                            else:
-                                new_articles.append(article)
-                        else:
-                            new_articles.append(article)
+                    if is_new and notify:
+                        new_count += 1
                 except Exception as e:
                     logger.error("Failed to store article %r: %s", sa.url, e)
 
             for source in sources_in_batch:
                 await repo.update_scrape_time(source)
 
-    logger.info("Scraped %d new articles.", len(new_articles))
-    if not new_articles:
-        return
+    logger.info("Scraped %d new articles.", new_count)
 
-    # 3. Get all active topics
-    topics = await repo.get_active_topics()
-    if not topics:
-        return
+    # 3. Match and deliver, including articles held back by earlier failures
+    await _match_and_deliver(repo, bot)
 
-    # Build per-user preferences (fetched once per user)
-    user_languages: dict[int, list[str]] = {}
-    user_sources: dict[int, list[str] | None] = {}
-    user_digest: dict[int, bool] = {}
-    user_telegram: dict[int, int] = {}
-    for topic in topics:
-        uid = topic.user_id
-        if uid not in user_languages:
-            user_languages[uid] = await repo.get_user_languages(uid)
-        if uid not in user_sources:
-            user_sources[uid] = await repo.get_user_sources(uid)
-        if uid not in user_digest:
-            u = await repo.get_user_by_id(uid)
-            user_digest[uid] = u.digest_mode if u else False
-            user_telegram[uid] = u.telegram_id if u else 0
-
-    # 4. Match articles to topics using article-first batching to minimize LLM calls.
-    #
-    #    First pass (keyword): for each article, collect candidate topics per user.
-    #    Second pass (LLM): one call per (user, article) pair instead of per topic.
-    #
-    # article_candidates: {article_id: {user_id: [topics]}}
-    article_candidates: dict[int, dict[int, list[Topic]]] = {}
-
-    for topic in topics:
-        user_langs = user_languages.get(topic.user_id, ["en", "hy"])
-        user_srcs = user_sources.get(topic.user_id)
-        allowed = set(user_srcs) if user_srcs is not None else None
-        keywords = json.loads(topic.keywords_json)
-
-        for article in new_articles:
-            is_tg = article.source.startswith("tg:")
-            # Telegram channels bypass the language filter (user opted in explicitly)
-            if not is_tg and SOURCE_LANGUAGES.get(article.source, "en") not in user_langs:
-                continue
-            # Telegram sources always require explicit source allowance
-            if is_tg and (allowed is None or article.source not in allowed):
-                continue
-            elif not is_tg and allowed is not None and article.source not in allowed:
-                continue
-            if is_tg:
-                # Tg posts bypass the keyword gate — Gemini handles cross-language relevance.
-                # Drop near-empty posts (emoji-only reactions) to avoid wasted LLM calls.
-                if len((article.title or "") + " " + (article.summary or "")) < 30:
-                    continue
-            elif not article_matches_keywords(article.title, article.summary, keywords):
-                continue
-            article_candidates.setdefault(article.id, {}).setdefault(
-                topic.user_id, []
-            ).append(topic)
-
-    # pending: {(user_id, article_id): (telegram_id, article, [matching topics])}
-    pending: dict[tuple[int, int], tuple[int, Article, list[Topic]]] = {}
-
-    # Build article lookup for fast access
-    article_by_id: dict[int, Article] = {a.id: a for a in new_articles}
-
-    for article_id, user_topics in article_candidates.items():
-        article = article_by_id[article_id]
-        for user_id, candidate_topics in user_topics.items():
-            telegram_id = user_telegram.get(user_id, 0)
-            if not telegram_id:
-                continue
-
-            logger.debug(
-                "Article %r: %d candidate topics for user %d, running LLM check...",
-                article.title, len(candidate_topics), user_id,
-            )
-
-            relevant_topics = await batch_check_multi_topic_relevance(
-                article, candidate_topics
-            )
-            if not relevant_topics:
-                continue
-
-            logger.info(
-                "Article %r: %d/%d topics relevant for user %d.",
-                article.title, len(relevant_topics), len(candidate_topics), user_id,
-            )
-
-            # Generate summary once per article (not per topic)
-            if article.content and len(article.content) > 100 and not article.summary:
-                summaries = await batch_generate_summaries(
-                    [(article.title, article.content)]
-                )
-                if summaries and summaries[0]:
-                    article.summary = summaries[0]
-                    await repo.update_article_summary(article.id, summaries[0])
-
-            key = (user_id, article_id)
-            if key not in pending:
-                pending[key] = (telegram_id, article, [])
-            pending[key][2].extend(relevant_topics)
-
-    # 5. Send one notification per (user, article), listing all matching topics.
-    #    Digest-mode users get articles queued instead of sent immediately.
-    #    mark_article_sent calls are batched to reduce commit overhead.
-    user_blocked: dict[int, bool] = {}
-
-    async with repo.batch():
-        for (user_id, _article_id), (telegram_id, article, matched_topics) in pending.items():
-            if user_blocked.get(user_id):
-                continue
-
-            unsent_topics = [
-                t for t in matched_topics
-                if not await repo.is_article_sent(article.id, t.id)
-            ]
-            if not unsent_topics:
-                continue
-
-            if user_digest.get(user_id):
-                # Queue for digest delivery — mark sent to prevent re-queueing next cycle
-                for t in unsent_topics:
-                    await repo.queue_digest_article(user_id, article.id, t.id)
-                    await repo.mark_article_sent(article.id, t.id)
-                continue
-
-            success = await _send_notification(bot, telegram_id, unsent_topics, article)
-
-            if not success:
-                user_blocked[user_id] = True
-                await repo.deactivate_all_topics(user_id)
-                continue
-
-            for t in unsent_topics:
-                await repo.mark_article_sent(article.id, t.id)
-
-    # 6. Raw-forward fan-out for Telegram channels
-    for article in new_articles:
-        if not article.source.startswith("tg:"):
-            continue
-        username = article.source[3:]
-        channel = await repo.get_telegram_channel_by_username(username)
-        if not channel:
-            continue
-        forward_users = await repo.get_users_with_forward_all(channel.id)
-        for fw_user_id, fw_telegram_id in forward_users:
-            if user_blocked.get(fw_user_id):
-                continue
-            if (fw_user_id, article.id) in pending:
-                continue  # already delivered via topic match
-            if await repo.is_article_forward_sent(fw_user_id, article.id):
-                continue
-            success = await _send_notification(bot, fw_telegram_id, [], article)
-            if success:
-                await repo.mark_article_forward_sent(fw_user_id, article.id)
-            else:
-                user_blocked[fw_user_id] = True
-
-    # 7. Clean up old articles (older than 30 days)
+    # 4. Clean up old articles (older than 30 days)
     deleted = await repo.delete_old_articles(days=30)
     if deleted:
         logger.info("Cleaned up %d old articles.", deleted)
@@ -324,25 +377,19 @@ async def send_digests(repo: Repository, bot: Bot) -> None:
             for article, topics in items
         ]
 
-        parts = format_digest_parts(payload)
-        try:
-            for part in parts:
-                await bot.send_message(
-                    chat_id=user.telegram_id,
-                    text=part,
-                    parse_mode="MarkdownV2",
-                    disable_web_page_preview=True,
-                )
-            await repo.clear_digest_queue(user.id)
-            logger.info(
-                "Sent digest to user %d (%d articles, %d messages).",
-                user.telegram_id, len(items), len(parts),
-            )
-        except Forbidden:
-            logger.warning("Digest: user %d blocked the bot.", user.telegram_id)
-            await repo.deactivate_all_topics(user.id)
-        except TelegramError as e:
-            logger.error("Digest: failed to send to %d: %s", user.telegram_id, e)
+        # Remove each message's articles as soon as it is delivered, so a failure
+        # halfway doesn't resend everything the next day.
+        article_ids = [article.id for article, _ in items]
+        sent = 0
+        for text, count in format_digest_chunks(payload):
+            result = await _send(bot, user.telegram_id, text, disable_web_page_preview=True)
+            if result is SendResult.BLOCKED:
+                await repo.deactivate_all_topics(user.id)
+            if result is not SendResult.SENT:
+                break
+            await repo.remove_from_digest_queue(user.id, article_ids[sent : sent + count])
+            sent += count
+        logger.info("Digest for user %d: sent %d/%d articles.", user.id, sent, len(items))
 
 
 def setup_scheduler(repo: Repository, bot: Bot, interval_minutes: int) -> AsyncIOScheduler:

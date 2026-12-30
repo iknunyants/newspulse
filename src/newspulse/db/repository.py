@@ -203,9 +203,13 @@ class Repository:
         return result.rowcount > 0
 
     async def reactivate_topics(self, user_id: int) -> int:
-        """Reactivate all topics for a user. Returns number reactivated."""
+        """Reactivate topics that were deactivated because the user blocked the bot.
+
+        Topics the user removed themselves stay removed. Returns number reactivated.
+        """
         result = await self._conn.execute(
-            "UPDATE topics SET active = 1 WHERE user_id = ? AND active = 0",
+            "UPDATE topics SET active = 1, auto_deactivated = 0 "
+            "WHERE user_id = ? AND active = 0 AND auto_deactivated = 1",
             (user_id,),
         )
         await self._commit()
@@ -253,9 +257,13 @@ class Repository:
         ]
 
     async def deactivate_all_topics(self, user_id: int) -> int:
-        """Deactivate all topics for a user. Returns number deactivated."""
+        """Deactivate all topics of a user who blocked the bot.
+
+        reactivate_topics() restores them. Returns number deactivated.
+        """
         result = await self._conn.execute(
-            "UPDATE topics SET active = 0 WHERE user_id = ?",
+            "UPDATE topics SET active = 0, auto_deactivated = 1 "
+            "WHERE user_id = ? AND active = 1",
             (user_id,),
         )
         await self._commit()
@@ -299,6 +307,7 @@ class Repository:
         forwarded_from: str | None = None,
         media_url: str | None = None,
         content_hash: str | None = None,
+        needs_match: bool = False,
     ) -> tuple[Article, bool]:
         url_hash = self._url_hash(url)
         async with self._conn.execute(
@@ -312,11 +321,11 @@ class Repository:
         await self._conn.execute(
             "INSERT INTO articles "
             "(url_hash, source, title, url, summary, published_at, content,"
-            " forwarded_from, media_url, content_hash) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " forwarded_from, media_url, content_hash, needs_match) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 url_hash, source, title, url, summary[:500], published_at,
-                content[:5000], forwarded_from, media_url, content_hash,
+                content[:5000], forwarded_from, media_url, content_hash, int(needs_match),
             ),
         )
         await self._commit()
@@ -326,6 +335,36 @@ class Repository:
         ) as cur:
             row = await cur.fetchone()
         return Article(**row), True
+
+    async def get_known_urls(self, urls: list[str]) -> set[str]:
+        """Return the subset of urls that are already stored."""
+        by_hash = {self._url_hash(u): u for u in urls}
+        hashes = list(by_hash)
+        known: set[str] = set()
+        for i in range(0, len(hashes), 500):
+            chunk = hashes[i : i + 500]
+            marks = ",".join("?" * len(chunk))
+            async with self._conn.execute(
+                f"SELECT url_hash FROM articles WHERE url_hash IN ({marks})", chunk
+            ) as cur:
+                known.update(by_hash[r["url_hash"]] for r in await cur.fetchall())
+        return known
+
+    async def get_articles_to_match(self, max_age_hours: int = 24) -> list[Article]:
+        """Articles not fully matched/delivered yet, oldest first."""
+        async with self._conn.execute(
+            f"SELECT {self._ARTICLE_COLS} FROM articles "
+            "WHERE needs_match = 1 AND created_at >= datetime('now', ? || ' hours') "
+            "ORDER BY id",
+            (f"-{max_age_hours}",),
+        ) as cur:
+            return [Article(**r) for r in await cur.fetchall()]
+
+    async def mark_article_matched(self, article_id: int) -> None:
+        await self._conn.execute(
+            "UPDATE articles SET needs_match = 0 WHERE id = ?", (article_id,)
+        )
+        await self._commit()
 
     async def update_article_summary(self, article_id: int, summary: str) -> None:
         await self._conn.execute(
@@ -500,6 +539,14 @@ class Repository:
             )
         return list(grouped.values())
 
+    async def remove_from_digest_queue(self, user_id: int, article_ids: list[int]) -> None:
+        """Remove delivered articles, leaving anything queued in the meantime."""
+        await self._conn.executemany(
+            "DELETE FROM digest_queue WHERE user_id = ? AND article_id = ?",
+            [(user_id, a) for a in article_ids],
+        )
+        await self._commit()
+
     async def clear_digest_queue(self, user_id: int) -> None:
         """Clear all queued digest items for a user after sending."""
         await self._conn.execute(
@@ -507,16 +554,16 @@ class Repository:
         )
         await self._commit()
 
-    async def find_recent_article_by_content_hash(
-        self, content_hash: str, since_iso: str, exclude_id: int = -1
-    ) -> Article | None:
+    async def find_duplicate_sources(self, article: Article, window_minutes: int) -> set[str]:
+        """Sources that carried the same text within the window before this article."""
+        if not article.content_hash:
+            return set()
         async with self._conn.execute(
-            f"SELECT {self._ARTICLE_COLS} FROM articles "
-            "WHERE content_hash = ? AND created_at >= ? AND id != ? LIMIT 1",
-            (content_hash, since_iso, exclude_id),
+            "SELECT DISTINCT source FROM articles "
+            "WHERE content_hash = ? AND id < ? AND created_at >= datetime(?, ? || ' minutes')",
+            (article.content_hash, article.id, article.created_at, f"-{window_minutes}"),
         ) as cur:
-            row = await cur.fetchone()
-        return Article(**row) if row else None
+            return {r["source"] for r in await cur.fetchall()}
 
     # --- Telegram channels ---
 
@@ -525,7 +572,9 @@ class Repository:
     ) -> int:
         await self._conn.execute(
             "INSERT INTO telegram_channels (username, title, added_by_user_id) "
-            "VALUES (?, ?, ?)",
+            "VALUES (?, ?, ?) "
+            "ON CONFLICT(username) DO UPDATE SET active = 1, title = excluded.title, "
+            "added_by_user_id = excluded.added_by_user_id",
             (username, title, added_by_user_id),
         )
         await self._commit()

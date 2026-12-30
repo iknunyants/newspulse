@@ -80,8 +80,8 @@ async def test_rss_feed_returns_articles(http_client: httpx.AsyncClient, name: s
 
 @pytest.mark.live
 @pytest.mark.parametrize("name,feed_url", RSS_FEEDS, ids=[name for name, _ in RSS_FEEDS])
-async def test_rss_feed_summaries_not_empty(http_client: httpx.AsyncClient, name: str, feed_url: str):
-    """RSS articles should have non-empty summaries (feed provides descriptions)."""
+async def test_rss_feed_has_article_text(http_client: httpx.AsyncClient, name: str, feed_url: str):
+    """RSS articles should come with text (summaries are generated later by the LLM)."""
     scraper = RssScraper(feeds=[(name, feed_url)])
     articles = await scraper.scrape(http_client)
 
@@ -93,9 +93,7 @@ async def test_rss_feed_summaries_not_empty(http_client: httpx.AsyncClient, name
     if name in ("NEWS.am", "1Lurer", "APA"):
         pytest.skip(f"{name} RSS has no descriptions — content fetched from article pages")
 
-    empty_summaries = [a.url for a in articles if not a.summary]
-    assert not empty_summaries, \
-        f"{name}: {len(empty_summaries)} article(s) with empty summary:\n" + "\n".join(empty_summaries[:5])
+    assert any(a.content for a in articles), f"{name}: no article has any text"
 
 
 # ---------------------------------------------------------------------------

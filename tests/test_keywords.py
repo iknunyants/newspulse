@@ -1,5 +1,5 @@
 """Unit tests for keyword matching logic."""
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -24,7 +24,7 @@ def test_case_insensitive():
 
 
 def test_partial_match():
-    """Keywords match as substrings."""
+    """Keywords match inflected forms."""
     assert article_matches_keywords("Armenian politics", "", ["Armenian"]) is True
 
 
@@ -40,24 +40,13 @@ def test_multiple_keywords_any_match():
     assert article_matches_keywords("Tech news", "", ["politics", "tech"]) is True
 
 
-def _make_fake_client(response_text: str) -> MagicMock:
-    fake_response = MagicMock()
-    fake_response.text = response_text
-    fake_model = MagicMock()
-    fake_model.generate_content = AsyncMock(return_value=fake_response)
-    fake_client = MagicMock()
-    fake_client.aio.models.generate_content = AsyncMock(return_value=fake_response)
-    return fake_client
-
-
 @pytest.mark.asyncio
 async def test_generate_keywords_includes_russian_when_requested():
-    fake_client = _make_fake_client('["Armenia", "Армения", "Հայաստան"]')
-    with patch("newspulse.matching.keywords.get_client", return_value=fake_client):
+    fake = AsyncMock(return_value='["Armenia", "Армения", "Հայաստան"]')
+    with patch("newspulse.matching.keywords.complete", fake):
         keywords = await generate_keywords("Armenia news", ["en", "ru", "hy"])
-    # Verify the prompt sent to Gemini contained Russian and Armenian instructions
-    call_args = fake_client.aio.models.generate_content.call_args
-    prompt = call_args.kwargs.get("contents") or call_args.args[1]
+    # Verify the prompt sent to the LLM contained Russian and Armenian instructions
+    prompt = fake.call_args.args[0]
     assert "Russian (Русский)" in prompt
     assert "Armenian (Հայerén)" in prompt or "Armenian" in prompt
     assert len(keywords) > 0
@@ -65,10 +54,16 @@ async def test_generate_keywords_includes_russian_when_requested():
 
 @pytest.mark.asyncio
 async def test_generate_keywords_excludes_russian_when_not_requested():
-    fake_client = _make_fake_client('["Armenia", "Հայаstану"]')
-    with patch("newspulse.matching.keywords.get_client", return_value=fake_client):
+    fake = AsyncMock(return_value='["Armenia", "Հայаstану"]')
+    with patch("newspulse.matching.keywords.complete", fake):
         await generate_keywords("Armenia news", ["en", "hy"])
-    call_args = fake_client.aio.models.generate_content.call_args
-    prompt = call_args.kwargs.get("contents") or call_args.args[1]
+    prompt = fake.call_args.args[0]
     assert "Russian" not in prompt
     assert "Armenian" in prompt
+
+
+def test_keyword_only_matches_at_word_start():
+    assert article_matches_keywords("He said so", "", ["AI"]) is False
+    assert article_matches_keywords("Give aid now", "", ["AI"]) is False
+    assert article_matches_keywords("New AI model", "", ["AI"]) is True
+    assert article_matches_keywords("Հայաստանում ընտրություններ", "", ["Հայաստան"]) is True

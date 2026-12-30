@@ -1,10 +1,10 @@
 import json
 import logging
-
-from google.genai import types
+import re
+from functools import lru_cache
 
 from newspulse.config import settings
-from newspulse.gemini_client import get_client
+from newspulse.llm_client import complete
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +21,7 @@ _LANG_NAMES: dict[str, str] = {
 
 
 async def generate_keywords(topic_text: str, languages: list[str] | None = None) -> list[str]:
-    """Use Gemini to generate search keywords for a topic.
+    """Use the LLM to generate search keywords for a topic.
 
     Pass the user's selected language codes so the prompt produces keyword
     variants in each language (e.g. Cyrillic for ru, Armenian script for hy).
@@ -40,14 +40,9 @@ async def generate_keywords(topic_text: str, languages: list[str] | None = None)
         "Be inclusive — it is better to cast a wide net.\n"
         "Return ONLY a valid JSON array of strings, no explanation."
     )
-    client = get_client()
     try:
-        response = await client.aio.models.generate_content(
-            model=settings.gemini_model_keywords,
-            contents=prompt,
-            config=types.GenerateContentConfig(temperature=0.3),
-        )
-        text = response.text.strip()
+        text = await complete(prompt, model=settings.llm_model_keywords, temperature=0.3)
+        text = text.strip()
         if text.startswith("```"):
             text = text.split("```")[1]
             if text.startswith("json"):
@@ -61,7 +56,15 @@ async def generate_keywords(topic_text: str, languages: list[str] | None = None)
     return [w for w in topic_text.split() if len(w) > 2]
 
 
-def article_matches_keywords(title: str, summary: str, keywords: list[str]) -> bool:
+@lru_cache(maxsize=4096)
+def _keyword_pattern(keyword: str) -> re.Pattern[str]:
+    # Match at the start of a word so inflected forms still hit ("Armenia" -> "Armenian").
+    # Short keywords must be whole words, otherwise "AI" would match "aid".
+    tail = r"(?!\w)" if len(keyword) <= 3 else ""
+    return re.compile(rf"(?<!\w){re.escape(keyword)}{tail}", re.IGNORECASE)
+
+
+def article_matches_keywords(title: str, text: str, keywords: list[str]) -> bool:
     """Fast case-insensitive keyword pre-filter."""
-    text = (title + " " + summary).lower()
-    return any(kw.lower() in text for kw in keywords)
+    haystack = f"{title} {text}"
+    return any(_keyword_pattern(kw).search(haystack) for kw in keywords if kw)
