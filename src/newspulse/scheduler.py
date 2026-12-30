@@ -17,14 +17,15 @@ from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from newspulse.config import settings
 from newspulse.db.models import Article, Topic
 from newspulse.db.repository import Repository
-from newspulse.formatting import format_digest_chunks, format_notification
+from newspulse.formatting import escape_md, format_digest_chunks, format_notification
+from newspulse.health import HealthMonitor
 from newspulse.matching.keywords import article_matches_keywords
 from newspulse.matching.relevance import (
     MATCH_TEXT_CHARS,
     RelevanceUnavailable,
     batch_check_multi_topic_relevance,
 )
-from newspulse.scrapers import SOURCE_LANGUAGES
+from newspulse.scrapers import SOURCE_LANGUAGES, get_all_source_names_with_channels
 from newspulse.scrapers.web import get_all_scrapers
 from newspulse.summarize import batch_generate_summaries
 
@@ -36,6 +37,12 @@ logger = logging.getLogger(__name__)
 MAX_NEWS_AGE = datetime.timedelta(hours=24)
 # After a gap this long, articles whose date can't be parsed are treated as old too.
 LONG_SCRAPE_GAP = datetime.timedelta(hours=6)
+
+
+# Cycles in a row without articles before a source counts as broken (3h at 15 min).
+# Single failures are common and usually fix themselves.
+SOURCE_ALERT_CYCLES = 12
+LLM_ALERT_CYCLES = 2
 
 
 class SendResult(Enum):
@@ -103,6 +110,16 @@ async def _send_notification(
     )
 
 
+async def _send_alerts(bot: Bot, health: HealthMonitor) -> None:
+    async def send(text: str) -> bool:
+        if settings.admin_telegram_id is None:
+            return True  # already logged
+        text = escape_md(f"NewsPulse status\n\n{text}"[:2000])
+        return await _send(bot, settings.admin_telegram_id, text) is SendResult.SENT
+
+    await health.flush(send)
+
+
 def _is_old_news(published_at: str | None, gap: datetime.timedelta) -> bool:
     """Whether an article is too old to announce, given the time since the last scrape."""
     published = None
@@ -167,7 +184,7 @@ async def _load_user_prefs(repo: Repository) -> dict[int, _UserPrefs]:
     return users
 
 
-async def _match_and_deliver(repo: Repository, bot: Bot) -> None:
+async def _match_and_deliver(repo: Repository, bot: Bot, health: HealthMonitor) -> None:
     """Match pending articles to topics and deliver them.
 
     An article stays pending (and is retried next cycle, for up to 24h) until every
@@ -180,6 +197,8 @@ async def _match_and_deliver(repo: Repository, bot: Bot) -> None:
     users = await _load_user_prefs(repo)
     blocked: set[int] = set()
     llm_down = False
+    llm_error = ""
+    llm_answered = False
     held = 0
 
     for article in articles:
@@ -212,9 +231,11 @@ async def _match_and_deliver(repo: Repository, bot: Bot) -> None:
 
             try:
                 relevant = await batch_check_multi_topic_relevance(article, topics)
+                llm_answered = True
             except RelevanceUnavailable as e:
                 logger.error("Relevance check unavailable, holding articles back: %s", e)
                 llm_down = e.outage
+                llm_error = str(e)[:300]
                 done = False
                 continue
             if not relevant:
@@ -273,11 +294,30 @@ async def _match_and_deliver(repo: Repository, bot: Bot) -> None:
         else:
             held += 1
 
+    # Odd answers for single articles don't count as long as others work
+    if llm_down or (llm_error and not llm_answered):
+        health.fail("Relevance check (LLM)", llm_error, threshold=LLM_ALERT_CYCLES)
+    elif llm_answered:
+        health.ok("Relevance check (LLM)")
+
     if held:
         logger.warning("%d articles held back; will retry next cycle.", held)
 
 
-async def scrape_and_notify(repo: Repository, bot: Bot) -> None:
+async def scrape_and_notify(
+    repo: Repository, bot: Bot, health: HealthMonitor | None = None
+) -> None:
+    health = health or HealthMonitor()
+    try:
+        await _run_scrape_cycle(repo, bot, health)
+        health.ok("News check")
+    except Exception as e:
+        logger.exception("Scrape cycle failed")
+        health.fail("News check", f"{type(e).__name__}: {e}"[:300])
+    await _send_alerts(bot, health)
+
+
+async def _run_scrape_cycle(repo: Repository, bot: Bot, health: HealthMonitor) -> None:
     logger.info("Starting scrape cycle...")
 
     # 1. Scrape all sources concurrently
@@ -288,6 +328,15 @@ async def scrape_and_notify(repo: Repository, bot: Bot) -> None:
             *[s.scrape(client) for s in scrapers],
             return_exceptions=True,
         )
+
+    seen_sources = {
+        sa.source for result in results if not isinstance(result, BaseException) for sa in result
+    }
+    for source in await get_all_source_names_with_channels(repo):
+        if source in seen_sources:
+            health.ok(f"Source {source}")
+        else:
+            health.fail(f"Source {source}", "no articles received", SOURCE_ALERT_CYCLES)
 
     # 2. Store new articles; skip notification for sources being scraped for the first time
     new_count = 0
@@ -343,7 +392,7 @@ async def scrape_and_notify(repo: Repository, bot: Bot) -> None:
     logger.info("Scraped %d new articles.", new_count)
 
     # 3. Match and deliver, including articles held back by earlier failures
-    await _match_and_deliver(repo, bot)
+    await _match_and_deliver(repo, bot, health)
 
     # 4. Clean up old articles (older than 30 days)
     deleted = await repo.delete_old_articles(days=30)
@@ -351,8 +400,11 @@ async def scrape_and_notify(repo: Repository, bot: Bot) -> None:
         logger.info("Cleaned up %d old articles.", deleted)
 
 
-async def send_digests(repo: Repository, bot: Bot) -> None:
+async def send_digests(
+    repo: Repository, bot: Bot, health: HealthMonitor | None = None
+) -> None:
     """Send queued digest articles to users whose digest_hour matches the current UTC hour."""
+    health = health or HealthMonitor()
     current_hour = datetime.datetime.now(datetime.timezone.utc).hour
     users = await repo.get_users_for_digest(current_hour)
     if not users:
@@ -389,15 +441,21 @@ async def send_digests(repo: Repository, bot: Bot) -> None:
                 break
             await repo.remove_from_digest_queue(user.id, article_ids[sent : sent + count])
             sent += count
+        if result is SendResult.SENT:
+            health.ok(f"Digest for user {user.id}")
+        elif result is SendResult.FAILED:
+            health.fail(f"Digest for user {user.id}", f"sent {sent} of {len(items)} articles")
         logger.info("Digest for user %d: sent %d/%d articles.", user.id, sent, len(items))
+    await _send_alerts(bot, health)
 
 
 def setup_scheduler(repo: Repository, bot: Bot, interval_minutes: int) -> AsyncIOScheduler:
     scheduler = AsyncIOScheduler()
+    health = HealthMonitor()
     scheduler.add_job(
         scrape_and_notify,
         trigger=IntervalTrigger(minutes=interval_minutes),
-        args=[repo, bot],
+        args=[repo, bot, health],
         id="scrape_job",
         replace_existing=True,
         misfire_grace_time=300,
@@ -405,7 +463,7 @@ def setup_scheduler(repo: Repository, bot: Bot, interval_minutes: int) -> AsyncI
     scheduler.add_job(
         send_digests,
         trigger=CronTrigger(minute=0),
-        args=[repo, bot],
+        args=[repo, bot, health],
         id="digest_job",
         replace_existing=True,
         misfire_grace_time=300,

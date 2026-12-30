@@ -43,6 +43,8 @@ TELEGRAM_BOT_TOKEN=your_token_here
 OPENROUTER_API_KEY=your_key_here
 ```
 
+Optionally set `ADMIN_TELEGRAM_ID` to your numeric Telegram ID. The bot then messages you when a news source, the LLM or a digest keeps failing, and again when it recovers.
+
 ### Run locally
 
 ```bash

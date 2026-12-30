@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     llm_model_keywords: str = "google/gemini-3-flash-preview"
     max_channels_per_user: int = 10
     telegram_dedup_window_minutes: int = 360
+    admin_telegram_id: int | None = None  # receives failure alerts
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
