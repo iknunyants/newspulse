@@ -2,7 +2,7 @@
 
 A Telegram bot that monitors news sources and sends you articles matching your topics of interest.
 
-![NewsPulse in action](assets/Gemini_Generated_Image_it3mg6it3mg6it3m.png.png)
+<img src="docs/logo.jpg" alt="NewsPulse logo" width="200">
 
 ## Features
 
