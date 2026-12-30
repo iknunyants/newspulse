@@ -34,16 +34,16 @@
 |---|---------|--------|
 | C1 | Structured Logging with Metrics | ☐ Pending |
 | C2 | Admin Health Command | ☐ Pending |
-| C3 | Source Failure Alerting | ☐ Pending |
+| C3 | Source Failure Alerting | ✅ Done |
 
 ### D. Testing
 
 | # | Feature | Status |
 |---|---------|--------|
 | D1 | Unit Tests for Core Logic | ✅ Done |
-| D2 | Scheduler Pipeline Test | ☐ Pending |
+| D2 | Scheduler Pipeline Test | ✅ Done |
 
-**13 done, 6 pending, 1 dropped.**
+**15 done, 5 pending, 1 dropped.**
 
 ---
 
@@ -89,10 +89,10 @@
 
 - [ ] **C2. Admin Health Command** — An admin-only `/health` command showing last scrape time per source, articles scraped in last cycle, and any recent errors. Useful for the bot operator.
 
-- [ ] **C3. Source Failure Alerting** — If a source fails to return articles for N consecutive cycles, log a warning or notify the admin. CSS-selector scrapers break silently on site redesigns.
+- [x] **C3. Source Failure Alerting** — The admin (`ADMIN_TELEGRAM_ID`) gets a Telegram message when a source returns nothing for 12 cycles in a row, the LLM keeps failing, a digest can't be delivered, or a scrape cycle crashes, and another when it recovers.
 
 ## D. Testing
 
 - [x] **D1. Unit Tests for Core Logic** — Added unit tests for repository CRUD, keyword matching, pause/resume, feedback, stats, and article expiry (36 tests total).
 
-- [ ] **D2. Scheduler Pipeline Test** — End-to-end test of `scrape_and_notify` with mocked scrapers and mocked Telegram API, verifying the full scrape → store → match → notify flow.
+- [x] **D2. Scheduler Pipeline Test** — End-to-end test of `scrape_and_notify` with mocked scrapers and mocked Telegram API, verifying the full scrape → store → match → notify flow.

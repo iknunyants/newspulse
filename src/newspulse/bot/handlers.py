@@ -721,6 +721,8 @@ async def digest_done_callback(
         )
     else:
         msg = "⬜ Digest mode OFF — you'll receive real\\-time notifications\\."
+        if await repo.get_digest_queue(user.id):
+            msg += "\nArticles already collected will arrive as a last digest within the hour\\."
     await query.edit_message_text(msg, parse_mode="MarkdownV2")
 
 
@@ -871,7 +873,7 @@ async def list_channels(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
         label = f"@{ch.username} — {ch.title}"
         if is_mine:
-            label += " \\(yours\\)"
+            label += " (yours)"
         lines.append(_esc(label))
 
         btns: list[InlineKeyboardButton] = []

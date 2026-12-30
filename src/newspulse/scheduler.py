@@ -437,6 +437,7 @@ async def send_digests(
             result = await _send(bot, user.telegram_id, text, disable_web_page_preview=True)
             if result is SendResult.BLOCKED:
                 await repo.deactivate_all_topics(user.id)
+                await repo.clear_digest_queue(user.id)
             if result is not SendResult.SENT:
                 break
             await repo.remove_from_digest_queue(user.id, article_ids[sent : sent + count])

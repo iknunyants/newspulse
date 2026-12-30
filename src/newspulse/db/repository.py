@@ -476,10 +476,14 @@ class Repository:
         await self._commit()
 
     async def get_users_for_digest(self, current_hour: int) -> list[User]:
-        """Get all users with digest_mode=1 whose digest_hour matches current_hour."""
+        """Users whose digest is due now.
+
+        Users who turned digest mode off get what is still queued at the next run.
+        """
         async with self._conn.execute(
             f"SELECT {self._USER_COLS} FROM users "
-            "WHERE digest_mode = 1 AND digest_hour = ?",
+            "WHERE (digest_mode = 1 AND digest_hour = ?) "
+            "OR (digest_mode = 0 AND id IN (SELECT user_id FROM digest_queue))",
             (current_hour,),
         ) as cur:
             rows = await cur.fetchall()

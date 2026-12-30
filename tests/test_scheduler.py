@@ -232,3 +232,28 @@ async def test_rss_does_not_redownload_known_articles(repo):
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         assert len(await scraper.scrape(client)) == 2
     assert requested == ["/rss", "/new"]
+
+
+async def test_digest_turned_off_sends_the_rest_once(repo, bot, llm, monkeypatch):
+    user, _ = await add_user(repo)
+    other_hour = (datetime.datetime.now(datetime.timezone.utc).hour + 5) % 24
+    await repo.set_digest_mode(user.id, True, other_hour)
+    await run(repo, bot, monkeypatch, scraped())
+    await scheduler.send_digests(repo, bot)
+    bot.send_message.assert_not_awaited()
+
+    await repo.set_digest_mode(user.id, False, other_hour)
+    await scheduler.send_digests(repo, bot)
+    await scheduler.send_digests(repo, bot)
+    assert bot.send_message.await_count == 1
+
+
+async def test_blocked_user_digest_is_not_retried(repo, bot, llm, monkeypatch):
+    user, _ = await add_user(repo)
+    await repo.set_digest_mode(user.id, True, 0)
+    await run(repo, bot, monkeypatch, scraped())
+    await repo.set_digest_mode(user.id, False, 0)
+    bot.send_message.side_effect = Forbidden("blocked")
+    await scheduler.send_digests(repo, bot)
+    await scheduler.send_digests(repo, bot)
+    assert bot.send_message.await_count == 1

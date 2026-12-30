@@ -18,7 +18,7 @@ dependencies = [
 dev = ["pytest>=8.0", "pytest-asyncio>=0.24", "ruff>=0.6"]
 
 [project.scripts]
-newspulse = "newspulse.__main__:main"
+newspulse = "newspulse.__main__:main_sync"
 
 [build-system]
 requires = ["hatchling"]
