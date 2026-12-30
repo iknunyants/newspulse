@@ -23,6 +23,13 @@ def reset_fetch_semaphore():
     base_mod._FETCH_SEMAPHORE = asyncio.Semaphore(5)
 
 
+@pytest.fixture(autouse=True)
+def no_admin(monkeypatch):
+    """Settings load the developer's .env; tests must not depend on its admin ID."""
+    from newspulse.config import settings
+    monkeypatch.setattr(settings, "admin_telegram_id", None)
+
+
 @pytest.fixture
 async def http_client():
     async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:

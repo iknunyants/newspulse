@@ -15,7 +15,7 @@ import pytest
 from newspulse.formatting import format_notification
 from newspulse.scrapers.base import ScrapedArticle
 from newspulse.scrapers.rss import RSS_FEEDS, RssScraper
-from newspulse.scrapers.web import ArkaScraper
+from newspulse.scrapers.web import ArkaScraper, LurerScraper
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -90,7 +90,7 @@ async def test_rss_feed_has_article_text(http_client: httpx.AsyncClient, name: s
 
     # These feeds provide titles only in the RSS; content is fetched from article pages.
     # Skip the summary check here since it depends on live page fetching.
-    if name in ("NEWS.am", "1Lurer", "APA"):
+    if name in ("NEWS.am", "APA"):
         pytest.skip(f"{name} RSS has no descriptions — content fetched from article pages")
 
     assert any(a.content for a in articles), f"{name}: no article has any text"
@@ -128,6 +128,18 @@ async def test_arka_scraper(http_client: httpx.AsyncClient):
 
     articles_with_date = [a for a in articles if a.published_at]
     assert articles_with_date, "ArkaScraper: no articles have published_at"
+
+
+@pytest.mark.live
+async def test_lurer_scraper(http_client: httpx.AsyncClient):
+    """1Lurer's news sitemap must list Armenian articles whose pages have body text."""
+    articles = await LurerScraper().scrape(http_client)
+    assert articles, "LurerScraper returned no articles — the sitemap may have changed"
+    for article in articles:
+        validate_article(article, expected_source="1Lurer")
+        assert article.published_at
+    with_text = sum(bool(a.content) for a in articles)
+    assert with_text > len(articles) / 2, "most articles should have body text"
 
 
 # ---------------------------------------------------------------------------

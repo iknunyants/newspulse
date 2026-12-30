@@ -19,7 +19,6 @@ RSS_FEEDS = [
     ("BBC World", "http://feeds.bbci.co.uk/news/world/rss.xml"),
     ("Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml"),
     ("CivilNet", "https://www.civilnet.am/hy/rss"),
-    ("1Lurer", "https://www.1lurer.am/hy/rss"),
     ("NEWS.am", "https://news.am/arm/rss/"),
     ("Azatutyun", "https://www.azatutyun.am/api/"),
     ("Hetq", "https://hetq.am/hy/rss"),

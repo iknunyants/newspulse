@@ -8,7 +8,7 @@ A Telegram bot that monitors news sources and sends you articles matching your t
 
 - **Topic-based monitoring** — describe what you're interested in (e.g., "AI developments in Armenia") and get relevant articles delivered to your Telegram
 - **Smart matching** — two-stage pipeline: fast keyword pre-filter + LLM relevance check
-- **Multiple sources** — RSS feeds (BBC, Al Jazeera, CivilNet, 1Lurer) and web scraping (Hetq, Mediamax)
+- **Multiple sources** — RSS feeds (BBC, Al Jazeera, CivilNet, Hetq, Mediamax) and web scraping (Arka, 1Lurer)
 - **Multi-user** — anyone can use the bot with their own set of topics
 
 ## Bot commands

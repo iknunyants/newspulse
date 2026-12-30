@@ -34,7 +34,19 @@ class ScrapedArticle:
 _FETCH_SEMAPHORE = asyncio.Semaphore(5)
 
 
-async def _fetch_article_content(client: httpx.AsyncClient, url: str) -> str:
+_BODY_SELECTORS = (
+    "article",
+    ".article-content",
+    ".article-body",
+    ".entry-content",
+    ".post-content",
+    "main",
+)
+
+
+async def _fetch_article_content(
+    client: httpx.AsyncClient, url: str, selectors: tuple[str, ...] = _BODY_SELECTORS
+) -> str:
     """Fetch an article page and extract its main body text."""
     async with _FETCH_SEMAPHORE:
         try:
@@ -46,14 +58,7 @@ async def _fetch_article_content(client: httpx.AsyncClient, url: str) -> str:
 
     soup = BeautifulSoup(resp.text, "lxml")
 
-    for selector in (
-        "article",
-        ".article-content",
-        ".article-body",
-        ".entry-content",
-        ".post-content",
-        "main",
-    ):
+    for selector in selectors:
         el = soup.select_one(selector)
         if el:
             text = el.get_text(separator=" ", strip=True)

@@ -92,6 +92,60 @@ class ArkaScraper(BaseScraper):
         return articles
 
 
+class LurerScraper(BaseScraper):
+    """Reads 1lurer.am (Public TV news) through its Google News sitemap; it has no RSS feed."""
+
+    SITEMAP_URL = "https://1lurer.am/google-news-sitemap.xml"
+    # The sitemap covers two days (~200 Armenian articles); the newest are enough
+    MAX_ARTICLES = 100
+
+    def __init__(self, known_urls: KnownUrls = no_known_urls) -> None:
+        self._known_urls = known_urls
+
+    async def scrape(self, client: httpx.AsyncClient) -> list[ScrapedArticle]:
+        try:
+            resp = await client.get(self.SITEMAP_URL, headers=HEADERS, timeout=20)
+            resp.raise_for_status()
+        except Exception as e:
+            logger.error("LurerScraper failed to fetch: %s", e)
+            return []
+
+        def _text(entry, tag: str) -> str:
+            el = entry.find(tag)
+            return el.get_text(strip=True) if el else ""
+
+        articles: list[ScrapedArticle] = []
+        for entry in BeautifulSoup(resp.content, "xml").find_all("url"):
+            url, title = _text(entry, "loc"), _text(entry, "title")
+            # The same sitemap lists Russian, English and Azerbaijani articles
+            if "/hy/" not in url or not title:
+                continue
+            articles.append(
+                ScrapedArticle(
+                    source="1Lurer",
+                    title=title,
+                    url=url,
+                    summary="",
+                    published_at=_text(entry, "publication_date") or None,
+                )
+            )
+        if not articles:
+            logger.warning("LurerScraper: the sitemap has no Armenian articles.")
+        articles.sort(key=lambda a: a.published_at or "", reverse=True)
+        articles = articles[: self.MAX_ARTICLES]
+
+        known = await self._known_urls([a.url for a in articles])
+        new = [a for a in articles if a.url not in known]
+        # Only the body: the rest of the page is tags, buttons and related articles.
+        # TV bulletins have no body and keep empty content.
+        bodies = await asyncio.gather(
+            *[_fetch_article_content(client, a.url, ("article .prose",)) for a in new]
+        )
+        for article, body in zip(new, bodies):
+            article.content = body
+        return articles
+
+
 async def get_all_scrapers(repo: "Repository") -> list[BaseScraper]:
     from newspulse.scrapers.rss import RssScraper
     from newspulse.scrapers.telegram import TelegramChannelScraper
@@ -99,6 +153,7 @@ async def get_all_scrapers(repo: "Repository") -> list[BaseScraper]:
     scrapers: list[BaseScraper] = [
         RssScraper(known_urls=repo.get_known_urls),
         ArkaScraper(known_urls=repo.get_known_urls),
+        LurerScraper(known_urls=repo.get_known_urls),
     ]
     channels = await repo.get_active_telegram_channels()
     if channels:
