@@ -1,7 +1,8 @@
 import asyncio
 
-import httpx
 import pytest
+
+from newspulse.scrapers.base import create_client
 
 
 def pytest_configure(config):
@@ -32,5 +33,5 @@ def no_admin(monkeypatch):
 
 @pytest.fixture
 async def http_client():
-    async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
+    async with create_client() as client:
         yield client

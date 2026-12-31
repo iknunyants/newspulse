@@ -52,7 +52,7 @@ async def env(tmp_path: Path, monkeypatch):
     """(repo, bot, fake scraper) with one user, one topic and an admin."""
     repo = await Repository.create(tmp_path / "test.db")
     user = await repo.get_or_create_user(1)
-    await repo.add_topic(user.id, "Armenia", ["Armenia"])
+    await repo.add_topic(user.id, "Armenia")
     await repo.update_scrape_time("BBC World")
     scraper = MagicMock(scrape=AsyncMock(return_value=[]))
     monkeypatch.setattr(scheduler, "get_all_scrapers", AsyncMock(return_value=[scraper]))
@@ -89,7 +89,7 @@ async def test_llm_outage_is_reported(env, monkeypatch):
     repo, bot, scraper = env
     scraper.scrape.return_value = [article()]
     monkeypatch.setattr(
-        scheduler, "batch_check_multi_topic_relevance",
+        scheduler, "find_relevant_topics",
         AsyncMock(side_effect=RelevanceUnavailable("HTTP 402: no credits", outage=True)),
     )
     health = HealthMonitor()

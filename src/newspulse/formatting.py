@@ -2,6 +2,13 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from newspulse.digest import DigestStory
+
+# Stories shown with a summary in a digest; the others are listed as headlines
+DIGEST_TOP_STORIES = 10
 
 _MD_SPECIAL = r"\_*[]()~`>#+-=|{}.!"
 
@@ -31,8 +38,8 @@ def extract_summary(text: str, max_sentences: int = 2, max_chars: int = 700) -> 
     sentences = re.split(r"(?<=[.!?։])\s+", text)
     chosen = sentences[:max_sentences]
     result = _truncate(" ".join(chosen).strip(), max_chars)
-    # Ensure it ends with punctuation
-    if result and result[-1] not in ".!?։…":
+    # Ensure it ends with punctuation (a colon is often typed for the Armenian full stop)
+    if result and result[-1] not in ".!?։:…":
         result += "."
     return result
 
@@ -72,65 +79,50 @@ def format_notification(
     return "\n\n".join(parts)
 
 
+def source_name(source: str) -> str:
+    """Name shown to users: Telegram channels are stored as tg:<username>."""
+    return "@" + source[3:] if source.startswith("tg:") else source
+
+
+def _source_links(story: DigestStory, limit: int = 5) -> str:
+    by_source = {a.source: a.url for a in reversed(story.articles)}  # first article wins
+    sources = list(dict.fromkeys(a.source for a in story.articles))
+    return " · ".join(
+        f"[{escape_md(source_name(s))}]({escape_url(by_source[s])})" for s in sources[:limit]
+    )
+
+
 def format_digest_chunks(
-    items: list[tuple[str, str, str, str, list[str]]],
-    max_len: int = 4096,
+    stories: list[DigestStory], max_len: int = 4096
 ) -> list[tuple[str, int]]:
     """Build MarkdownV2 digest messages split to stay under Telegram's character limit.
 
-    Each item is (title, summary, source, url, topic_texts).
-    Returns (message, number of items in it) pairs, each message under max_len characters.
+    The first DIGEST_TOP_STORIES stories get a summary, the rest one line each.
+    Returns (message, number of stories in it) pairs.
     """
     parts: list[tuple[str, int]] = []
-    header = "📰 *Your Daily Digest*\n"
-    current_entries: list[str] = []
-    current_header = header
-    current_len = len(header)
-    article_index = 1
+    current = "📰 *Your Daily Digest*"
+    count = 0
 
-    for title, summary, source, url, topic_texts in items:
-        short = extract_summary(summary, max_sentences=1)
-        topics_str = escape_md(_truncate(", ".join(topic_texts), 300))
-        entry = (
-            f"*{article_index}\\. {escape_md(_truncate(title, 300))}*\n"
-            f"{escape_md(short)}\n"
-            f"📰 _{escape_md(source)}_ · 🏷 _{topics_str}_\n"
-            f"[Read]({escape_url(url)})"
-        )
-        # "\n\n" separator between entries
-        needed = len(entry) + (2 if current_entries else 0)
-        if current_entries and current_len + needed > max_len:
-            parts.append((current_header + "\n\n".join(current_entries), len(current_entries)))
-            current_header = "📰 *Your Daily Digest \\(continued\\)*\n"
-            current_entries = []
-            current_len = len(current_header)
-        current_entries.append(entry)
-        current_len += needed
-        article_index += 1
+    for i, story in enumerate(stories):
+        article = story.articles[0]
+        title = escape_md(_truncate(article.title, 300))
+        if i < DIGEST_TOP_STORIES:
+            summary = escape_md(extract_summary(article.summary or article.content))
+            topics = escape_md(_truncate(", ".join(story.topic_texts), 300))
+            lines = [f"*{i + 1}\\. {title}*", summary, f"🏷 _{topics}_", _source_links(story)]
+            entry = "\n\n" + "\n".join(line for line in lines if line)
+        else:
+            entry = f"\n• {title} — {_source_links(story)}"
+            if i == DIGEST_TOP_STORIES:
+                entry = "\n\n*Also today*" + entry
+        if count and len(current) + len(entry) > max_len:
+            parts.append((current, count))
+            current = "📰 *Your Daily Digest \\(continued\\)*"
+            count = 0
+            entry = "\n\n" + entry.lstrip("\n")
+        current += entry
+        count += 1
 
-    if current_entries:
-        parts.append((current_header + "\n\n".join(current_entries), len(current_entries)))
-    elif not parts:
-        # Empty digest — return just the header
-        parts.append((header, 0))
-
+    parts.append((current, count))
     return parts
-
-
-def format_digest_parts(
-    items: list[tuple[str, str, str, str, list[str]]],
-    max_len: int = 4096,
-) -> list[str]:
-    """Like format_digest_chunks, but returns only the messages."""
-    return [text for text, _ in format_digest_chunks(items, max_len)]
-
-
-def format_digest(
-    items: list[tuple[str, str, str, str, list[str]]],
-) -> str:
-    """Build a MarkdownV2 daily digest message.
-
-    Each item is (title, summary, source, url, topic_texts).
-    Returns the first message part (use format_digest_parts for multi-part digests).
-    """
-    return format_digest_parts(items)[0]

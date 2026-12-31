@@ -51,7 +51,7 @@ async def test_set_user_sources(repo: Repository):
 
 async def test_add_topic(repo: Repository):
     user = await repo.get_or_create_user(100)
-    topic = await repo.add_topic(user.id, "Armenian politics", ["Armenia", "politics"])
+    topic = await repo.add_topic(user.id, "Armenian politics")
     assert topic.topic_text == "Armenian politics"
     assert topic.active is True
     assert topic.user_id == user.id
@@ -60,15 +60,15 @@ async def test_add_topic(repo: Repository):
 async def test_count_active_topics(repo: Repository):
     user = await repo.get_or_create_user(100)
     assert await repo.count_active_topics(user.id) == 0
-    await repo.add_topic(user.id, "topic1", ["kw1"])
+    await repo.add_topic(user.id, "topic1")
     assert await repo.count_active_topics(user.id) == 1
-    await repo.add_topic(user.id, "topic2", ["kw2"])
+    await repo.add_topic(user.id, "topic2")
     assert await repo.count_active_topics(user.id) == 2
 
 
 async def test_deactivate_topic(repo: Repository):
     user = await repo.get_or_create_user(100)
-    topic = await repo.add_topic(user.id, "test", ["kw"])
+    topic = await repo.add_topic(user.id, "test")
     assert await repo.deactivate_topic(topic.id, user.id) is True
     assert await repo.count_active_topics(user.id) == 0
     # Can't deactivate again
@@ -77,8 +77,8 @@ async def test_deactivate_topic(repo: Repository):
 
 async def test_reactivate_topics(repo: Repository):
     user = await repo.get_or_create_user(100)
-    await repo.add_topic(user.id, "topic1", ["kw1"])
-    await repo.add_topic(user.id, "topic2", ["kw2"])
+    await repo.add_topic(user.id, "topic1")
+    await repo.add_topic(user.id, "topic2")
 
     # Deactivate all
     deactivated = await repo.deactivate_all_topics(user.id)
@@ -133,15 +133,15 @@ async def test_upsert_article(repo: Repository):
 
 async def test_article_sent_tracking(repo: Repository):
     user = await repo.get_or_create_user(100)
-    topic = await repo.add_topic(user.id, "test", ["kw"])
+    topic = await repo.add_topic(user.id, "test")
     article, _ = await repo.upsert_article(
         source="Test", title="T", url="https://example.com/1",
         summary="S", published_at=None,
     )
 
-    assert await repo.is_article_sent(article.id, topic.id) is False
+    assert await repo.is_article_sent(article.id, user.id) is False
     await repo.mark_article_sent(article.id, topic.id)
-    assert await repo.is_article_sent(article.id, topic.id) is True
+    assert await repo.is_article_sent(article.id, user.id) is True
 
 
 async def test_batch_defers_commit(repo: Repository):
@@ -149,8 +149,8 @@ async def test_batch_defers_commit(repo: Repository):
     user = await repo.get_or_create_user(100)
 
     async with repo.batch():
-        await repo.add_topic(user.id, "topic A", ["kw1"])
-        await repo.add_topic(user.id, "topic B", ["kw2"])
+        await repo.add_topic(user.id, "topic A")
+        await repo.add_topic(user.id, "topic B")
         await repo.upsert_article(
             source="Test", title="T", url="https://example.com/1",
             summary="S", published_at=None,
@@ -188,7 +188,7 @@ async def test_get_user_stats_empty(repo: Repository):
 
 async def test_get_user_stats_with_data(repo: Repository):
     user = await repo.get_or_create_user(100)
-    topic = await repo.add_topic(user.id, "test topic", ["kw"])
+    topic = await repo.add_topic(user.id, "test topic")
     article, _ = await repo.upsert_article(
         source="Test", title="T", url="https://example.com/1",
         summary="S", published_at=None,
@@ -211,7 +211,7 @@ async def test_get_total_articles_count(repo: Repository):
 
 async def test_pause_topic(repo: Repository):
     user = await repo.get_or_create_user(100)
-    topic = await repo.add_topic(user.id, "test", ["kw"])
+    topic = await repo.add_topic(user.id, "test")
     assert topic.paused is False
 
     paused = await repo.pause_topic(topic.id, user.id)
@@ -229,7 +229,7 @@ async def test_pause_topic(repo: Repository):
 
 async def test_resume_topic(repo: Repository):
     user = await repo.get_or_create_user(100)
-    topic = await repo.add_topic(user.id, "test", ["kw"])
+    topic = await repo.add_topic(user.id, "test")
     await repo.pause_topic(topic.id, user.id)
 
     resumed = await repo.resume_topic(topic.id, user.id)
@@ -242,8 +242,8 @@ async def test_resume_topic(repo: Repository):
 
 async def test_get_paused_topics(repo: Repository):
     user = await repo.get_or_create_user(100)
-    t1 = await repo.add_topic(user.id, "topic1", ["kw1"])
-    await repo.add_topic(user.id, "topic2", ["kw2"])
+    t1 = await repo.add_topic(user.id, "topic1")
+    await repo.add_topic(user.id, "topic2")
     await repo.pause_topic(t1.id, user.id)
 
     paused = await repo.get_paused_topics(user.id)
@@ -253,7 +253,7 @@ async def test_get_paused_topics(repo: Repository):
 
 async def test_pause_already_paused(repo: Repository):
     user = await repo.get_or_create_user(100)
-    topic = await repo.add_topic(user.id, "test", ["kw"])
+    topic = await repo.add_topic(user.id, "test")
     await repo.pause_topic(topic.id, user.id)
     # Can't pause again
     assert await repo.pause_topic(topic.id, user.id) is False
@@ -261,7 +261,7 @@ async def test_pause_already_paused(repo: Repository):
 
 async def test_resume_not_paused(repo: Repository):
     user = await repo.get_or_create_user(100)
-    topic = await repo.add_topic(user.id, "test", ["kw"])
+    topic = await repo.add_topic(user.id, "test")
     # Can't resume if not paused
     assert await repo.resume_topic(topic.id, user.id) is False
 
@@ -327,7 +327,7 @@ async def test_get_users_for_digest(repo: Repository):
 
 async def test_digest_queue_and_clear(repo: Repository):
     user = await repo.get_or_create_user(100)
-    topic = await repo.add_topic(user.id, "test", ["kw"])
+    topic = await repo.add_topic(user.id, "test")
     article, _ = await repo.upsert_article(
         source="Test", title="T", url="https://example.com/1",
         summary="S", published_at=None,
@@ -347,8 +347,8 @@ async def test_digest_queue_and_clear(repo: Repository):
 async def test_digest_queue_groups_by_article(repo: Repository):
     """Multiple topics for the same article appear as one entry."""
     user = await repo.get_or_create_user(100)
-    t1 = await repo.add_topic(user.id, "topic1", ["kw1"])
-    t2 = await repo.add_topic(user.id, "topic2", ["kw2"])
+    t1 = await repo.add_topic(user.id, "topic1")
+    t2 = await repo.add_topic(user.id, "topic2")
     article, _ = await repo.upsert_article(
         source="Test", title="T", url="https://example.com/1",
         summary="S", published_at=None,
@@ -399,7 +399,7 @@ async def test_delete_old_articles(repo: Repository):
 async def test_delete_old_articles_cascades_sent(repo: Repository):
     """Deleting old articles should also clean up sent_articles."""
     user = await repo.get_or_create_user(100)
-    topic = await repo.add_topic(user.id, "test", ["kw"])
+    topic = await repo.add_topic(user.id, "test")
     article, _ = await repo.upsert_article(
         source="Test", title="Old", url="https://example.com/old",
         summary="S", published_at=None,
@@ -416,13 +416,13 @@ async def test_delete_old_articles_cascades_sent(repo: Repository):
     deleted = await repo.delete_old_articles(days=30)
     assert deleted == 1
     # sent_articles record should also be gone
-    assert await repo.is_article_sent(article.id, topic.id) is False
+    assert await repo.is_article_sent(article.id, user.id) is False
 
 
 async def test_delete_old_articles_cascades_digest_and_feedback(repo: Repository):
     """Deleting old articles should clean up digest_queue and article_feedback (FK safety)."""
     user = await repo.get_or_create_user(100)
-    topic = await repo.add_topic(user.id, "test", ["kw"])
+    topic = await repo.add_topic(user.id, "test")
     article, _ = await repo.upsert_article(
         source="Test", title="Old", url="https://example.com/old-fk",
         summary="S", published_at=None,
@@ -455,26 +455,28 @@ async def test_delete_old_articles_cascades_digest_and_feedback(repo: Repository
     assert row[0] == 0
 
 
-async def test_update_topic_keywords(repo: Repository):
+async def test_stories_are_tracked_per_user(repo: Repository):
     user = await repo.get_or_create_user(999)
-    topic = await repo.add_topic(user.id, "Test topic", ["keyword1", "keyword2"])
-    assert topic.id is not None
+    other = await repo.get_or_create_user(998)
+    topic = await repo.add_topic(user.id, "t")
+    first, _ = await repo.upsert_article("BBC World", "a", "u1", "", None)
+    second, _ = await repo.upsert_article("APA", "b", "u2", "", None)
+    await repo.set_article_story(first.id, first.id, "Something happened.")
+    await repo.set_article_story(second.id, first.id, "Something happened, again.")
+    assert await repo.get_recent_stories() == [(first.id, "Something happened.")]
 
-    new_kws = ["Armenia", "Армения", "Հայаstану", "Пашинян"]
-    await repo.update_topic_keywords(topic.id, new_kws)
-
-    topics = await repo.get_active_topics(user_id=user.id)
-    assert len(topics) == 1
-    import json
-    stored = json.loads(topics[0].keywords_json)
-    assert stored == new_kws
-
+    await repo.mark_article_sent(second.id, topic.id)
+    assert await repo.is_story_sent(first.id, user.id) is True
+    assert await repo.is_story_sent(first.id, other.id) is False
+    assert await repo.is_story_queued(first.id, user.id) is False
+    await repo.queue_digest_article(user.id, second.id, topic.id)
+    assert await repo.is_story_queued(first.id, user.id) is True
 
 
 async def test_removed_topic_stays_removed_on_start(repo: Repository):
     user = await repo.get_or_create_user(900)
-    removed = await repo.add_topic(user.id, "Removed", [])
-    await repo.add_topic(user.id, "Kept", [])
+    removed = await repo.add_topic(user.id, "Removed")
+    await repo.add_topic(user.id, "Kept")
     await repo.deactivate_topic(removed.id, user.id)
     await repo.deactivate_all_topics(user.id)
     assert await repo.reactivate_topics(user.id) == 1

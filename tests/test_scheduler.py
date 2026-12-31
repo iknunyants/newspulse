@@ -16,6 +16,10 @@ from newspulse.scrapers.base import ScrapedArticle
 from newspulse.scrapers.rss import RssScraper
 
 
+def all_topics(article, topic_texts):
+    return {relevance.topic_key(t) for t in topic_texts}
+
+
 @pytest.fixture
 async def repo(tmp_path: Path):
     r = await Repository.create(tmp_path / "test.db")
@@ -30,10 +34,15 @@ def bot():
 
 @pytest.fixture
 def llm(monkeypatch):
-    """Relevance check that says yes to everything; tests override side_effect."""
-    check = AsyncMock(side_effect=lambda article, topics: topics)
-    monkeypatch.setattr(scheduler, "batch_check_multi_topic_relevance", check)
-    monkeypatch.setattr(scheduler, "batch_generate_summaries", AsyncMock(return_value=[""]))
+    """Relevance check that says yes to everything; tests override side_effect.
+
+    Every article is its own story, and digests keep the order of their stories.
+    """
+    check = AsyncMock(side_effect=all_topics)
+    monkeypatch.setattr(scheduler, "find_relevant_topics", check)
+    monkeypatch.setattr(scheduler, "describe_article", AsyncMock(return_value=("Event", "")))
+    monkeypatch.setattr(scheduler, "find_same_story", AsyncMock(return_value=None))
+    monkeypatch.setattr(scheduler, "rank_stories", AsyncMock(side_effect=lambda s: s))
     return check
 
 
@@ -60,7 +69,7 @@ async def run(repo, bot, monkeypatch, *articles):
 
 async def add_user(repo, telegram_id=1, sources=None):
     user = await repo.get_or_create_user(telegram_id)
-    topic = await repo.add_topic(user.id, "Armenia", ["Armenia"])
+    topic = await repo.add_topic(user.id, "Armenia")
     if sources:
         await repo.set_user_sources(user.id, sources)
     for source in ("BBC World", "tg:a", "tg:b"):
@@ -77,7 +86,7 @@ async def test_relevant_article_sent_once(repo, bot, llm, monkeypatch):
 
 async def test_irrelevant_article_not_sent_or_rechecked(repo, bot, llm, monkeypatch):
     await add_user(repo)
-    llm.side_effect = lambda article, topics: []
+    llm.side_effect = lambda article, topics: set()
     await run(repo, bot, monkeypatch, scraped())
     await run(repo, bot, monkeypatch, scraped())
     bot.send_message.assert_not_awaited()
@@ -91,7 +100,7 @@ async def test_outage_holds_articles_then_delivers(repo, bot, llm, monkeypatch):
     bot.send_message.assert_not_awaited()
     assert llm.await_count == 1, "should stop calling the API for the rest of the cycle"
 
-    llm.side_effect = lambda article, topics: topics
+    llm.side_effect = all_topics
     await run(repo, bot, monkeypatch)
     assert bot.send_message.await_count == 2
 
@@ -130,9 +139,70 @@ async def test_blocked_user_topics_return_on_start(repo, bot, llm, monkeypatch):
     assert await repo.reactivate_topics(user.id) == 1
 
 
-async def test_keyword_in_rss_body_matches(repo, bot, llm, monkeypatch):
+async def test_one_call_covers_all_users_and_routes_by_topic(repo, bot, llm, monkeypatch):
+    for telegram_id, topic in ((1, "Armenia"), (2, "armenia "), (3, "Aviation")):
+        user = await repo.get_or_create_user(telegram_id)
+        await repo.add_topic(user.id, topic)
+    await repo.update_scrape_time("BBC World")
+    llm.side_effect = lambda article, topics: {"armenia"}
+    await run(repo, bot, monkeypatch, scraped())
+    assert llm.await_count == 1
+    assert [c.kwargs["chat_id"] for c in bot.send_message.await_args_list] == [1, 2]
+
+
+async def test_same_story_is_sent_once_per_user(repo, bot, llm, monkeypatch):
+    await add_user(repo, 1)
+    await add_user(repo, 2, ["APA"])  # doesn't follow the source of the first article
+    await repo.update_scrape_time("APA")
+    scheduler.find_same_story.side_effect = lambda event, stories: (
+        stories[0][0] if stories else None
+    )
+    await run(repo, bot, monkeypatch, scraped("https://e.com/1"),
+              scraped("https://e.com/2", source="APA"))
+    await run(repo, bot, monkeypatch, scraped("https://e.com/3"))
+    sent = [(c.kwargs["chat_id"], c.kwargs["text"]) for c in bot.send_message.await_args_list]
+    assert [chat_id for chat_id, _ in sent] == [1, 2]
+    assert "BBC World" in sent[0][1] and "APA" in sent[1][1]
+
+
+async def test_digest_lists_a_story_once_with_all_sources(repo, bot, llm, monkeypatch):
+    user, _ = await add_user(repo)
+    await repo.update_scrape_time("APA")
+    await repo.set_digest_mode(user.id, True, 0)
+    scheduler.find_same_story.side_effect = lambda event, stories: (
+        stories[0][0] if stories else None
+    )
+    await run(repo, bot, monkeypatch, scraped("https://e.com/1"),
+              scraped("https://e.com/2", source="APA"))
+    monkeypatch.setattr(
+        repo, "get_users_for_digest", AsyncMock(return_value=[await repo.get_user_by_id(user.id)])
+    )
+    await scheduler.send_digests(repo, bot)
+    assert bot.send_message.await_count == 1
+    text = bot.send_message.await_args.kwargs["text"]
+    assert "[BBC World](https://e.com/1) · [APA](https://e.com/2)" in text
+    assert "2\\." not in text
+
+    # The story was in a digest already, so a late article about it isn't queued again
+    await run(repo, bot, monkeypatch, scraped("https://e.com/3"))
+    assert await repo.get_digest_queue(user.id) == []
+
+
+async def test_unusable_description_still_delivers(repo, bot, llm, monkeypatch):
     await add_user(repo)
-    await run(repo, bot, monkeypatch, scraped(title="Summit opens", content="Leaders of Armenia"))
+    scheduler.describe_article.return_value = ("", "")
+    await run(repo, bot, monkeypatch, scraped())
+    assert bot.send_message.await_count == 1
+    scheduler.find_same_story.assert_not_awaited()
+
+
+async def test_outage_while_grouping_holds_the_article(repo, bot, llm, monkeypatch):
+    await add_user(repo)
+    scheduler.find_same_story.side_effect = LLMError("HTTP 402")
+    await run(repo, bot, monkeypatch, scraped())
+    bot.send_message.assert_not_awaited()
+    scheduler.find_same_story.side_effect = None
+    await run(repo, bot, monkeypatch)
     assert bot.send_message.await_count == 1
 
 
@@ -171,7 +241,7 @@ async def test_forward_all_works_in_outage_without_duplicate(repo, bot, llm, mon
     llm.side_effect = RelevanceUnavailable("402", outage=True)
     await run(repo, bot, monkeypatch, scraped(source="tg:a", title="A long channel post about it"
                                               " all", summary="more text"))
-    llm.side_effect = lambda article, topics: topics
+    llm.side_effect = all_topics
     await run(repo, bot, monkeypatch)
     assert bot.send_message.await_count == 1
 
@@ -196,22 +266,6 @@ async def test_digest_keeps_only_undelivered_articles(repo, bot, llm, monkeypatc
     bot.send_message.side_effect = None
     await scheduler.send_digests(repo, bot)
     assert await repo.get_digest_queue(user.id) == []
-
-
-@pytest.mark.parametrize("n_topics", [1, 2])
-@pytest.mark.parametrize("answer,outage", [
-    (LLMError("HTTP 402: credits depleted"), True),
-    ("", False),
-    ('["yes", "no", "yes"]', False),
-])
-async def test_relevance_failure_raises(repo, monkeypatch, n_topics, answer, outage):
-    monkeypatch.setattr(relevance, "complete", AsyncMock(side_effect=[answer]))
-    user = await repo.get_or_create_user(1)
-    topics = [await repo.add_topic(user.id, f"t{i}", []) for i in range(n_topics)]
-    article, _ = await repo.upsert_article("BBC World", "t", "u", "", None)
-    with pytest.raises(RelevanceUnavailable) as exc:
-        await relevance.batch_check_multi_topic_relevance(article, topics)
-    assert exc.value.outage is outage
 
 
 async def test_rss_does_not_redownload_known_articles(repo):

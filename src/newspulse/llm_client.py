@@ -1,6 +1,8 @@
 """Minimal async client for the OpenRouter chat completions API."""
 import asyncio
+import json
 import logging
+from typing import Any
 
 import httpx
 
@@ -47,6 +49,17 @@ async def complete(
                 logger.warning("LLM call failed (attempt %d/%d): %s", attempt, _ATTEMPTS, e)
                 await asyncio.sleep(2 ** (attempt - 1))
     raise AssertionError("unreachable")
+
+
+def parse_json(text: str) -> Any:
+    """Parse a JSON answer, with or without a Markdown code fence around it.
+
+    Raises json.JSONDecodeError if it isn't JSON.
+    """
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.strip("`").removeprefix("json")
+    return json.loads(text)
 
 
 async def _request(client: httpx.AsyncClient, payload: dict) -> str:

@@ -1,6 +1,11 @@
 """Offline tests for web scrapers."""
-import httpx
+import ssl
 
+import httpx
+import pytest
+
+from newspulse.scrapers.base import create_client
+from newspulse.scrapers.telegram import _title
 from newspulse.scrapers.web import LurerScraper
 
 
@@ -54,3 +59,23 @@ async def test_lurer_scraper_survives_errors():
     transport = httpx.MockTransport(lambda r: httpx.Response(500))
     async with httpx.AsyncClient(transport=transport) as client:
         assert await LurerScraper().scrape(client) == []
+
+
+async def test_only_azatutyun_is_limited_to_tls12():
+    def newest_tls(client, url):
+        return client._transport_for_url(httpx.URL(url))._pool._ssl_context.maximum_version
+
+    async with create_client() as client:
+        assert newest_tls(client, "https://www.azatutyun.am/api/") is ssl.TLSVersion.TLSv1_2
+        assert newest_tls(client, "https://hetq.am/hy/rss") is not ssl.TLSVersion.TLSv1_2
+
+
+@pytest.mark.parametrize("content,title", [
+    ("Правительство одобрило программу\nПодробности", "Правительство одобрило программу"),
+    ("🇦🇲\nПравительство одобрило новую программу", "🇦🇲 Правительство одобрило новую программу"),
+    ("Дональд Трамп:\nМы будем вести переговоры", "Дональд Трамп: Мы будем вести переговоры"),
+    ("⚡️", "⚡️"),
+    ("", ""),
+])
+def test_telegram_title_skips_short_lead_ins(content, title):
+    assert _title(content) == title

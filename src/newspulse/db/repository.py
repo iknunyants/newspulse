@@ -121,15 +121,13 @@ class Repository:
 
     # --- Topics ---
 
-    async def add_topic(self, user_id: int, topic_text: str, keywords: list[str]) -> Topic:
-        keywords_json = json.dumps(keywords, ensure_ascii=False)
+    async def add_topic(self, user_id: int, topic_text: str) -> Topic:
         await self._conn.execute(
-            "INSERT INTO topics (user_id, topic_text, keywords_json) VALUES (?, ?, ?)",
-            (user_id, topic_text, keywords_json),
+            "INSERT INTO topics (user_id, topic_text) VALUES (?, ?)", (user_id, topic_text)
         )
         await self._commit()
         async with self._conn.execute(
-            "SELECT id, user_id, topic_text, keywords_json, active, "
+            "SELECT id, user_id, topic_text, active, "
             "created_at, paused "
             "FROM topics WHERE user_id = ? ORDER BY id DESC LIMIT 1",
             (user_id,),
@@ -139,7 +137,6 @@ class Repository:
             id=row["id"],
             user_id=row["user_id"],
             topic_text=row["topic_text"],
-            keywords_json=row["keywords_json"],
             active=bool(row["active"]),
             created_at=row["created_at"],
             paused=bool(row["paused"]),
@@ -159,7 +156,7 @@ class Repository:
         paused_filter = "" if include_paused else " AND paused = 0"
         if user_id is not None:
             query = (
-                "SELECT id, user_id, topic_text, keywords_json, active, "
+                "SELECT id, user_id, topic_text, active, "
                 "created_at, paused "
                 f"FROM topics WHERE user_id = ? AND active = 1{paused_filter}"
                 " ORDER BY id"
@@ -167,7 +164,7 @@ class Repository:
             params = (user_id,)
         else:
             query = (
-                "SELECT id, user_id, topic_text, keywords_json, active, "
+                "SELECT id, user_id, topic_text, active, "
                 "created_at, paused "
                 f"FROM topics WHERE active = 1{paused_filter} ORDER BY id"
             )
@@ -179,20 +176,12 @@ class Repository:
                 id=r["id"],
                 user_id=r["user_id"],
                 topic_text=r["topic_text"],
-                keywords_json=r["keywords_json"],
                 active=bool(r["active"]),
                 created_at=r["created_at"],
                 paused=bool(r["paused"]),
             )
             for r in rows
         ]
-
-    async def update_topic_keywords(self, topic_id: int, keywords: list[str]) -> None:
-        await self._conn.execute(
-            "UPDATE topics SET keywords_json = ? WHERE id = ?",
-            (json.dumps(keywords, ensure_ascii=False), topic_id),
-        )
-        await self._commit()
 
     async def deactivate_topic(self, topic_id: int, user_id: int) -> bool:
         result = await self._conn.execute(
@@ -238,7 +227,7 @@ class Repository:
     async def get_paused_topics(self, user_id: int) -> list[Topic]:
         """Get all paused (but active) topics for a user."""
         async with self._conn.execute(
-            "SELECT id, user_id, topic_text, keywords_json, active, created_at, paused "
+            "SELECT id, user_id, topic_text, active, created_at, paused "
             "FROM topics WHERE user_id = ? AND active = 1 AND paused = 1 "
             "ORDER BY id",
             (user_id,),
@@ -248,7 +237,6 @@ class Repository:
             Topic(
                 id=r["id"], user_id=r["user_id"],
                 topic_text=r["topic_text"],
-                keywords_json=r["keywords_json"],
                 active=bool(r["active"]),
                 created_at=r["created_at"],
                 paused=bool(r["paused"]),
@@ -293,7 +281,7 @@ class Repository:
 
     _ARTICLE_COLS = (
         "id, url_hash, source, title, url, summary, published_at, created_at, content,"
-        " forwarded_from, media_url, content_hash"
+        " forwarded_from, media_url, content_hash, story_id, event"
     )
 
     async def upsert_article(
@@ -373,10 +361,12 @@ class Repository:
         )
         await self._commit()
 
-    async def is_article_sent(self, article_id: int, topic_id: int) -> bool:
+    async def is_article_sent(self, article_id: int, user_id: int) -> bool:
+        """Whether the user already received the article, or has it in their digest queue."""
         async with self._conn.execute(
-            "SELECT 1 FROM sent_articles WHERE article_id = ? AND topic_id = ?",
-            (article_id, topic_id),
+            "SELECT 1 FROM sent_articles s JOIN topics t ON t.id = s.topic_id "
+            "WHERE s.article_id = ? AND t.user_id = ? LIMIT 1",
+            (article_id, user_id),
         ) as cur:
             return await cur.fetchone() is not None
 
@@ -386,6 +376,43 @@ class Repository:
             (article_id, topic_id),
         )
         await self._commit()
+
+    # --- Stories (articles reporting the same event) ---
+
+    async def set_article_story(self, article_id: int, story_id: int, event: str) -> None:
+        await self._conn.execute(
+            "UPDATE articles SET story_id = ?, event = ? WHERE id = ?",
+            (story_id, event, article_id),
+        )
+        await self._commit()
+
+    async def get_recent_stories(self, hours: int = 36) -> list[tuple[int, str]]:
+        """(story_id, event) of each story that started in the last hours."""
+        async with self._conn.execute(
+            "SELECT id, event FROM articles "
+            "WHERE story_id = id AND created_at >= datetime('now', ? || ' hours') ORDER BY id",
+            (f"-{hours}",),
+        ) as cur:
+            return [(r["id"], r["event"]) for r in await cur.fetchall()]
+
+    async def is_story_sent(self, story_id: int, user_id: int) -> bool:
+        """Whether the user already received an article of the story, or has one queued."""
+        async with self._conn.execute(
+            "SELECT 1 FROM sent_articles s "
+            "JOIN topics t ON t.id = s.topic_id JOIN articles a ON a.id = s.article_id "
+            "WHERE a.story_id = ? AND t.user_id = ? LIMIT 1",
+            (story_id, user_id),
+        ) as cur:
+            return await cur.fetchone() is not None
+
+    async def is_story_queued(self, story_id: int, user_id: int) -> bool:
+        """Whether the user's next digest already contains the story."""
+        async with self._conn.execute(
+            "SELECT 1 FROM digest_queue q JOIN articles a ON a.id = q.article_id "
+            "WHERE a.story_id = ? AND q.user_id = ? LIMIT 1",
+            (story_id, user_id),
+        ) as cur:
+            return await cur.fetchone() is not None
 
     # --- Scrape log ---
 
@@ -506,9 +533,9 @@ class Repository:
         """Return pending digest items grouped by article for a user."""
         async with self._conn.execute(
             "SELECT a.id, a.url_hash, a.source, a.title, a.url, a.summary, "
-            "  a.published_at, a.created_at, a.content, "
+            "  a.published_at, a.created_at, a.content, a.story_id, a.event, "
             "  t.id as t_id, t.user_id as t_user_id, t.topic_text, "
-            "  t.keywords_json, t.active, t.created_at as t_created, t.paused "
+            "  t.active, t.created_at as t_created, t.paused "
             "FROM digest_queue dq "
             "JOIN articles a ON a.id = dq.article_id "
             "JOIN topics t ON t.id = dq.topic_id "
@@ -527,7 +554,7 @@ class Repository:
                         id=r["id"], url_hash=r["url_hash"], source=r["source"],
                         title=r["title"], url=r["url"], summary=r["summary"],
                         published_at=r["published_at"], created_at=r["created_at"],
-                        content=r["content"],
+                        content=r["content"], story_id=r["story_id"], event=r["event"],
                     ),
                     [],
                 )
@@ -535,7 +562,6 @@ class Repository:
                 Topic(
                     id=r["t_id"], user_id=r["t_user_id"],
                     topic_text=r["topic_text"],
-                    keywords_json=r["keywords_json"],
                     active=bool(r["active"]),
                     created_at=r["t_created"],
                     paused=bool(r["paused"]),

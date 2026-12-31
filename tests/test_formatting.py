@@ -1,67 +1,58 @@
 """Unit tests for formatting utilities."""
 import re
 
-from newspulse.formatting import format_digest, format_digest_parts, format_notification
+from newspulse.db.models import Article
+from newspulse.digest import DigestStory
+from newspulse.formatting import (
+    DIGEST_TOP_STORIES,
+    format_digest_chunks,
+    format_notification,
+)
 
 
-def test_format_digest_basic():
-    items = [
-        ("Article One", "First sentence. Second.", "BBC World",
-         "https://example.com/1", ["Armenia"]),
-        ("Article Two", "Another summary.", "Al Jazeera",
-         "https://example.com/2", ["Politics", "Economy"]),
-    ]
-    msg = format_digest(items)
-    assert "Daily Digest" in msg
-    assert "Article One" in msg
-    assert "Article Two" in msg
-    assert "BBC World" in msg
-    assert "example.com/1" in msg
-    assert "example.com/2" in msg
+def story(i=1, title="Title", summary="Summary.", sources=("BBC World",), topics=("Armenia",)):
+    return DigestStory(
+        [
+            Article(i, "", s, title, f"https://e.com/a_b/{i}/{n}", summary, None, "")
+            for n, s in enumerate(sources)
+        ],
+        list(topics),
+    )
 
 
-def test_format_digest_numbered():
-    items = [
-        ("Title A", "Summary.", "Source", "https://example.com/a", ["topic"]),
-        ("Title B", "Summary.", "Source", "https://example.com/b", ["topic"]),
-    ]
-    msg = format_digest(items)
-    assert "1\\." in msg
-    assert "2\\." in msg
+def test_digest_story_has_all_sources_and_topics():
+    [(msg, count)] = format_digest_chunks([
+        story(1, "First", sources=("APA", "tg:foo", "APA"), topics=("Iran", "Russia")),
+        story(2, "Second"),
+    ])
+    assert count == 2
+    assert "*1\\. First*" in msg and "*2\\. Second*" in msg
+    assert "Iran, Russia" in msg
+    assert "[APA](https://e.com/a_b/1/0) · [@foo](https://e.com/a_b/1/1)" in msg
+    assert msg.count("[APA]") == 1
+    assert "Also today" not in msg
 
 
-def test_format_digest_empty():
-    msg = format_digest([])
-    assert "Daily Digest" in msg
+def test_digest_shows_less_important_stories_as_headlines():
+    [(msg, _)] = format_digest_chunks([story(i, f"Title {i}", "Details.") for i in range(12)])
+    assert msg.count("Details") == DIGEST_TOP_STORIES
+    assert msg.index("Also today") < msg.index("• Title 10")
+    assert msg.count("Also today") == 1
 
 
-def test_format_digest_parts_splits_large_digest():
-    # Create enough articles to exceed 4096 chars in one message
-    items = [
-        (
-            f"Article with a fairly long title number {i}",
-            "This is a summary sentence that adds to the length of the message.",
-            "BBC World",
-            f"https://example.com/article/{i}",
-            ["Armenia", "Politics"],
-        )
-        for i in range(30)
-    ]
-    parts = format_digest_parts(items)
-    assert len(parts) > 1, "Large digest should be split into multiple parts"
-    for part in parts:
-        assert len(part) <= 4096, f"Part exceeds 4096 chars: {len(part)}"
-    assert "Daily Digest" in parts[0]
-    assert "continued" in parts[1]
-
-
-def test_format_digest_parts_small_digest_single_part():
-    items = [
-        ("Short title", "Brief summary.", "Source", "https://example.com/x", ["topic"]),
-    ]
-    parts = format_digest_parts(items)
-    assert len(parts) == 1
-    assert "Short title" in parts[0]
+def test_long_digest_is_split_without_losing_stories():
+    chunks = format_digest_chunks([
+        story(i, f"Title_{i} *x* " + "word " * 20, "A long summary. " * 20, topics=["T_1"])
+        for i in range(100)
+    ])
+    assert len(chunks) > 2
+    assert sum(count for _, count in chunks) == 100
+    assert "continued" not in chunks[0][0]
+    for text, _ in chunks:
+        assert len(text) <= 4096
+        assert _unclosed_entities(text) == []
+    for text, _ in chunks[1:]:
+        assert "continued" in text
 
 
 def test_format_notification_structure():
@@ -88,17 +79,6 @@ def _unclosed_entities(text: str) -> list[str]:
             else:
                 stack.append(c)
     return stack
-
-
-def test_every_digest_part_has_balanced_formatting():
-    items = [
-        (f"Title_{i} *x*", "A summary.", "BBC", f"https://e.com/a_b/{i}", ["Topic"])
-        for i in range(100)
-    ]
-    parts = format_digest_parts(items)
-    assert len(parts) > 2
-    for part in parts:
-        assert _unclosed_entities(part) == []
 
 
 def test_long_armenian_text_fits_in_one_message():

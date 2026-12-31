@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS topics (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id       INTEGER NOT NULL REFERENCES users(id),
     topic_text    TEXT NOT NULL,
-    keywords_json TEXT NOT NULL DEFAULT '[]',
+    keywords_json TEXT NOT NULL DEFAULT '[]',  -- no longer used
     active        INTEGER NOT NULL DEFAULT 1,
     created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 )
@@ -159,6 +159,9 @@ async def init_db(conn: aiosqlite.Connection) -> None:
         "ALTER TABLE articles ADD COLUMN content_hash TEXT",
         # 1 = still has to be matched/delivered; retried every cycle until done
         "ALTER TABLE articles ADD COLUMN needs_match INTEGER NOT NULL DEFAULT 0",
+        # Articles reporting the same event share the id of the first one
+        "ALTER TABLE articles ADD COLUMN story_id INTEGER",
+        "ALTER TABLE articles ADD COLUMN event TEXT",
         # 1 = deactivated because the user blocked the bot (not removed by the user)
         "ALTER TABLE topics ADD COLUMN auto_deactivated INTEGER NOT NULL DEFAULT 0",
     ]:
@@ -170,4 +173,5 @@ async def init_db(conn: aiosqlite.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_articles_content_hash "
         "ON articles(content_hash, created_at)"
     )
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_story ON articles(story_id)")
     await conn.commit()

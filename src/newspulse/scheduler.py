@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from enum import Enum
 
-import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
@@ -17,17 +16,24 @@ from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from newspulse.config import settings
 from newspulse.db.models import Article, Topic
 from newspulse.db.repository import Repository
-from newspulse.formatting import escape_md, format_digest_chunks, format_notification
-from newspulse.health import HealthMonitor
-from newspulse.matching.keywords import article_matches_keywords
-from newspulse.matching.relevance import (
-    MATCH_TEXT_CHARS,
-    RelevanceUnavailable,
-    batch_check_multi_topic_relevance,
+from newspulse.digest import group_stories, rank_stories
+from newspulse.formatting import (
+    escape_md,
+    format_digest_chunks,
+    format_notification,
+    source_name,
 )
+from newspulse.health import HealthMonitor
+from newspulse.llm_client import LLMError
+from newspulse.matching.relevance import (
+    RelevanceUnavailable,
+    find_relevant_topics,
+    topic_key,
+)
+from newspulse.matching.stories import describe_article, find_same_story
 from newspulse.scrapers import SOURCE_LANGUAGES, get_all_source_names_with_channels
+from newspulse.scrapers.base import create_client
 from newspulse.scrapers.web import get_all_scrapers
-from newspulse.summarize import batch_generate_summaries
 
 logger = logging.getLogger(__name__)
 
@@ -88,15 +94,10 @@ async def _send_notification(
     bot: Bot, telegram_id: int, topics: list[Topic], article: Article
 ) -> SendResult:
     """Send a single article notification."""
-    source_display = (
-        "@" + article.source[3:]
-        if article.source.startswith("tg:")
-        else article.source
-    )
     text = format_notification(
         title=article.title,
         content=article.summary or article.content,
-        source=source_display,
+        source=source_name(article.source),
         url=article.url,
         topic_texts=[t.topic_text for t in topics],
         forwarded_from=article.forwarded_from,
@@ -143,7 +144,7 @@ class _UserPrefs:
     languages: list[str]
     sources: set[str] | None
     digest: bool
-    topics: list[tuple[Topic, list[str]]] = field(default_factory=list)  # (topic, keywords)
+    topics: list[Topic] = field(default_factory=list)
 
     def allows(self, article: Article) -> bool:
         if article.source.startswith("tg:"):
@@ -152,19 +153,6 @@ class _UserPrefs:
         if SOURCE_LANGUAGES.get(article.source, "en") not in self.languages:
             return False
         return self.sources is None or article.source in self.sources
-
-    def candidate_topics(self, article: Article) -> list[Topic]:
-        text = article.content or article.summary
-        if article.source.startswith("tg:"):
-            # Channel posts bypass the keyword gate — the LLM handles cross-language
-            # relevance. Drop near-empty posts (emoji-only) to avoid wasted LLM calls.
-            if len(f"{article.title} {article.summary}") < 30:
-                return []
-            return [t for t, _ in self.topics]
-        return [
-            t for t, keywords in self.topics
-            if article_matches_keywords(article.title, text[:MATCH_TEXT_CHARS], keywords)
-        ]
 
 
 async def _load_user_prefs(repo: Repository) -> dict[int, _UserPrefs]:
@@ -180,8 +168,71 @@ async def _load_user_prefs(repo: Repository) -> dict[int, _UserPrefs]:
                 sources=set(json.loads(user.sources_json)) if user.sources_json else None,
                 digest=user.digest_mode,
             )
-        users[topic.user_id].topics.append((topic, json.loads(topic.keywords_json)))
+        users[topic.user_id].topics.append(topic)
     return users
+
+
+async def _identify_story(repo: Repository, article: Article) -> None:
+    """Summarise the article and link it to an earlier story about the same event."""
+    event, summary = await describe_article(article)
+    story_id = await find_same_story(event, await repo.get_recent_stories()) if event else None
+    if summary and len(article.content) > 100:
+        article.summary = summary
+        await repo.update_article_summary(article.id, summary)
+    article.event = event or article.title
+    article.story_id = story_id or article.id
+    await repo.set_article_story(article.id, article.story_id, article.event)
+    if story_id:
+        logger.info("Article %r repeats story %d.", article.title, story_id)
+
+
+async def _match_article(
+    repo: Repository, article: Article, users: dict[int, _UserPrefs]
+) -> dict[int, list[Topic]]:
+    """Return the relevant topics of each user the article should go to.
+
+    Raises RelevanceUnavailable if the LLM gives no answer.
+    """
+    relevant = await find_relevant_topics(
+        article, [t.topic_text for prefs in users.values() for t in prefs.topics]
+    )
+    matches = {
+        user_id: topics
+        for user_id, prefs in users.items()
+        if (topics := [t for t in prefs.topics if topic_key(t.topic_text) in relevant])
+    }
+    if matches and article.story_id is None:
+        try:
+            await _identify_story(repo, article)
+        except LLMError as e:
+            raise RelevanceUnavailable(str(e), outage=True) from e
+    return matches
+
+
+async def _deliver(
+    repo: Repository,
+    bot: Bot,
+    article: Article,
+    user_id: int,
+    prefs: _UserPrefs,
+    topics: list[Topic],
+) -> SendResult | None:
+    """Send the article or queue it for the digest. None = the user knows the story."""
+    if await repo.is_story_sent(article.story_id, user_id):
+        # A digest lists every source of a story, unless it was in an earlier digest
+        if not (prefs.digest and await repo.is_story_queued(article.story_id, user_id)):
+            return None
+
+    if not prefs.digest:
+        result = await _send_notification(bot, prefs.telegram_id, topics, article)
+        if result is not SendResult.SENT:
+            return result
+    async with repo.batch():
+        for t in topics:
+            if prefs.digest:
+                await repo.queue_digest_article(user_id, article.id, t.id)
+            await repo.mark_article_sent(article.id, t.id)
+    return SendResult.SENT
 
 
 async def _match_and_deliver(repo: Repository, bot: Bot, health: HealthMonitor) -> None:
@@ -204,67 +255,53 @@ async def _match_and_deliver(repo: Repository, bot: Bot, health: HealthMonitor) 
     for article in articles:
         done = True
         delivered: set[int] = set()
+        is_post = article.source.startswith("tg:")
         dup_sources = (
             await repo.find_duplicate_sources(article, settings.telegram_dedup_window_minutes)
-            if article.source.startswith("tg:")
+            if is_post
             else set()
         )
 
+        waiting: dict[int, _UserPrefs] = {}  # users this article may interest
         for user_id, prefs in users.items():
             if user_id in blocked or not prefs.allows(article):
                 continue
-            topics = prefs.candidate_topics(article)
-            if not topics:
+            # Near-empty posts (emoji-only) aren't worth an LLM call
+            if is_post and len(f"{article.title} {article.summary}") < 30:
                 continue
             # Already handled in an earlier cycle, via topics or forward-all
             if await repo.is_article_forward_sent(user_id, article.id):
                 continue
-            if any([await repo.is_article_sent(article.id, t.id) for t in topics]):
+            if await repo.is_article_sent(article.id, user_id):
                 delivered.add(user_id)
                 continue
             # Same post already seen in another channel this user follows
             if prefs.sources and dup_sources & prefs.sources:
                 continue
-            if llm_down:
-                done = False
-                continue
+            waiting[user_id] = prefs
 
+        matches: dict[int, list[Topic]] = {}
+        if waiting and llm_down:
+            done = False
+        elif waiting:
             try:
-                relevant = await batch_check_multi_topic_relevance(article, topics)
+                matches = await _match_article(repo, article, waiting)
                 llm_answered = True
             except RelevanceUnavailable as e:
                 logger.error("Relevance check unavailable, holding articles back: %s", e)
                 llm_down = e.outage
                 llm_error = str(e)[:300]
                 done = False
-                continue
-            if not relevant:
+
+        for user_id, topics in matches.items():
+            result = await _deliver(repo, bot, article, user_id, waiting[user_id], topics)
+            if result is None:
                 continue
             logger.info(
-                "Article %r: %d/%d topics relevant for user %d.",
-                article.title, len(relevant), len(topics), user_id,
+                "Article %r for user %d: %s (%s).",
+                article.title, user_id, result.value, ", ".join(t.topic_text for t in topics),
             )
-
-            # Generate summary once per article (not per topic)
-            if len(article.content) > 100 and not article.summary:
-                summaries = await batch_generate_summaries([(article.title, article.content)])
-                if summaries and summaries[0]:
-                    article.summary = summaries[0]
-                    await repo.update_article_summary(article.id, summaries[0])
-
-            if prefs.digest:
-                async with repo.batch():
-                    for t in relevant:
-                        await repo.queue_digest_article(user_id, article.id, t.id)
-                        await repo.mark_article_sent(article.id, t.id)
-                delivered.add(user_id)
-                continue
-
-            result = await _send_notification(bot, prefs.telegram_id, relevant, article)
             if result is SendResult.SENT:
-                async with repo.batch():
-                    for t in relevant:
-                        await repo.mark_article_sent(article.id, t.id)
                 delivered.add(user_id)
             elif result is SendResult.BLOCKED:
                 blocked.add(user_id)
@@ -273,7 +310,7 @@ async def _match_and_deliver(repo: Repository, bot: Bot, health: HealthMonitor) 
                 done = False
 
         # Raw-forward fan-out for Telegram channels
-        if article.source.startswith("tg:"):
+        if is_post:
             channel = await repo.get_telegram_channel_by_username(article.source[3:])
             forward_users = await repo.get_users_with_forward_all(channel.id) if channel else []
             for user_id, telegram_id in forward_users:
@@ -322,8 +359,7 @@ async def _run_scrape_cycle(repo: Repository, bot: Bot, health: HealthMonitor) -
 
     # 1. Scrape all sources concurrently
     scrapers = await get_all_scrapers(repo)
-    transport = httpx.AsyncHTTPTransport(retries=2)
-    async with httpx.AsyncClient(transport=transport, follow_redirects=True, timeout=30) as client:
+    async with create_client() as client:
         results = await asyncio.gather(
             *[s.scrape(client) for s in scrapers],
             return_exceptions=True,
@@ -417,36 +453,26 @@ async def send_digests(
         if not items:
             continue
 
-        # Build digest payload: (title, summary, source, url, topic_texts)
-        payload = [
-            (
-                article.title,
-                article.summary or article.content,
-                article.source,
-                article.url,
-                [t.topic_text for t in topics],
-            )
-            for article, topics in items
-        ]
-
-        # Remove each message's articles as soon as it is delivered, so a failure
+        # Remove each message's stories as soon as it is delivered, so a failure
         # halfway doesn't resend everything the next day.
-        article_ids = [article.id for article, _ in items]
+        stories = await rank_stories(group_stories(items))
         sent = 0
-        for text, count in format_digest_chunks(payload):
+        for text, count in format_digest_chunks(stories):
             result = await _send(bot, user.telegram_id, text, disable_web_page_preview=True)
             if result is SendResult.BLOCKED:
                 await repo.deactivate_all_topics(user.id)
                 await repo.clear_digest_queue(user.id)
             if result is not SendResult.SENT:
                 break
-            await repo.remove_from_digest_queue(user.id, article_ids[sent : sent + count])
+            await repo.remove_from_digest_queue(
+                user.id, [a.id for story in stories[sent : sent + count] for a in story.articles]
+            )
             sent += count
         if result is SendResult.SENT:
             health.ok(f"Digest for user {user.id}")
         elif result is SendResult.FAILED:
-            health.fail(f"Digest for user {user.id}", f"sent {sent} of {len(items)} articles")
-        logger.info("Digest for user %d: sent %d/%d articles.", user.id, sent, len(items))
+            health.fail(f"Digest for user {user.id}", f"sent {sent} of {len(stories)} stories")
+        logger.info("Digest for user %d: sent %d/%d stories.", user.id, sent, len(stories))
     await _send_alerts(bot, health)
 
 

@@ -51,7 +51,7 @@
 
 - [x] **A1. Topic Pause/Resume** — `/pause_topic` and `/resume_topic` commands let users temporarily mute a topic without deleting it. Paused topics are excluded from the matching pipeline and shown with a ⏸ indicator in topic lists.
 
-- [x] **A2. Digest Mode** — Instead of real-time per-article notifications, users can opt into a daily digest delivered at a chosen hour. Articles are still matched every 15 minutes but queued and sent as one bundled message, reducing notification noise.
+- [x] **A2. Digest Mode** — Instead of real-time per-article notifications, users can opt into a daily digest delivered at a chosen hour. Articles are still matched every 15 minutes but queued and sent as one bundled message, reducing notification noise. Stories are grouped across sources and ranked by importance.
 
 - [x] **A3. Article Feedback Buttons** — Each notification includes 👍/👎 inline buttons. Feedback is stored in an `article_feedback` table and can later be used to tune keyword lists or LLM prompts per user.
 
@@ -71,7 +71,7 @@
 
 - [x] **B2. Article Expiry** — Articles older than 30 days are automatically deleted (along with their `sent_articles` records) at the end of each scrape cycle, preventing unbounded database growth.
 
-- [x] **B3. Cross-Topic LLM Batching** — Group relevance checks by article instead of by topic. If one article matches keywords for 5 topics, ask the LLM once "is this relevant to topics A, B, C, D, E?" instead of 5 separate calls. Cuts LLM costs proportionally to topic overlap.
+- [x] **B3. Cross-Topic LLM Batching** — Group relevance checks by article instead of by topic. If one article matches keywords for 5 topics, ask the LLM once "is this relevant to topics A, B, C, D, E?" instead of 5 separate calls. Cuts LLM costs proportionally to topic overlap. Since Dec 2026 one call covers all users, and the keyword filter is gone.
 
 - [x] **B4. Fix Repository Abstraction Leaks** — Moved raw SQL from `scheduler.py` into proper repository methods (`get_telegram_id`, `deactivate_all_topics`). All DB access now goes through the repository.
 

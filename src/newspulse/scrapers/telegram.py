@@ -20,6 +20,19 @@ def _content_hash(text: str) -> str:
     return hashlib.sha256(chunk.encode()).hexdigest()
 
 
+def _title(content: str) -> str:
+    """The first lines of a post, up to the first one with real text.
+
+    Posts often start with a lone emoji or a short lead-in such as a name.
+    """
+    title = ""
+    for line in content.split("\n"):
+        title = f"{title} {line}".strip()
+        if sum(c.isalpha() for c in title) >= 20:
+            break
+    return title[:120]
+
+
 async def fetch_channel_title(username: str, client: httpx.AsyncClient) -> str | None:
     """Fetch the display title for a public Telegram channel.
 
@@ -124,11 +137,7 @@ class TelegramChannelScraper(BaseScraper):
         if not content and not media_url:
             return None
 
-        if content:
-            first_line = content.split("\n")[0][:120]
-            title = first_line if first_line else f"@{channel.username}: new post"
-        else:
-            title = f"@{channel.username}: new post"
+        title = _title(content) or f"@{channel.username}: new post"
 
         summary = content[:200] if content else ""
         ch = _content_hash(content) if content else None

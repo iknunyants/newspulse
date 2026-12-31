@@ -14,7 +14,6 @@ from telegram.ext import ContextTypes, ConversationHandler
 from newspulse.config import settings
 from newspulse.db.repository import Repository
 from newspulse.formatting import escape_md as _esc
-from newspulse.matching.keywords import generate_keywords
 from newspulse.scrapers import (
     SOURCE_LANGUAGES,
     SUPPORTED_LANGUAGES,
@@ -307,11 +306,7 @@ async def _do_add_topic(
         )
         return
 
-    await context.bot.send_message(chat_id, "⏳ Adding your topic…")
-
-    user_langs = await repo.get_user_languages(user.id)
-    keywords = await generate_keywords(topic_text, user_langs)
-    topic = await repo.add_topic(user.id, topic_text, keywords)
+    topic = await repo.add_topic(user.id, topic_text)
 
     await context.bot.send_message(
         chat_id,

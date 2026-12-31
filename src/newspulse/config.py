@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     max_topics_per_user: int = 10
     llm_model: str = "google/gemini-3.1-flash-lite"
-    llm_model_keywords: str = "google/gemini-3-flash-preview"
+    llm_model_stories: str = "google/gemini-3-flash-preview"
     max_channels_per_user: int = 10
     telegram_dedup_window_minutes: int = 360
     admin_telegram_id: int | None = None  # receives failure alerts

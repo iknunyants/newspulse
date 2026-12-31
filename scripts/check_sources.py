@@ -15,12 +15,11 @@ import asyncio
 import sys
 import textwrap
 
-import httpx
 
 sys.path.insert(0, "src")
 
 from newspulse.formatting import format_notification
-from newspulse.scrapers.base import ScrapedArticle
+from newspulse.scrapers.base import ScrapedArticle, create_client
 from newspulse.scrapers.rss import RSS_FEEDS, RssScraper
 from newspulse.scrapers.web import _FETCH_SEMAPHORE, ArkaScraper  # noqa: F401
 
@@ -117,7 +116,7 @@ async def run(n_samples: int, filter_source: str | None) -> None:
 
     results: dict[str, list[ScrapedArticle] | str] = {}
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
+    async with create_client() as client:
         tasks = {name: scraper.scrape(client) for name, scraper in scrapers}
         for name, coro in tasks.items():
             try:

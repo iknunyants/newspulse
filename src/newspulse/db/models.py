@@ -17,7 +17,6 @@ class Topic:
     id: int
     user_id: int
     topic_text: str
-    keywords_json: str
     active: bool
     created_at: str
     paused: bool = False
@@ -37,6 +36,9 @@ class Article:
     forwarded_from: str | None = None
     media_url: str | None = None
     content_hash: str | None = None
+    # Articles reporting the same event share a story_id: the id of the first one
+    story_id: int | None = None
+    event: str | None = None  # what happened, as one English sentence
 
 
 @dataclass

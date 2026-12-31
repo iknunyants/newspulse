@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import ssl
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -16,6 +17,20 @@ HEADERS = {
         "Chrome/120.0.0.0 Safari/537.36"
     )
 }
+
+
+def create_client() -> httpx.AsyncClient:
+    """HTTP client for all news sources."""
+    # Azatutyun's CDN answers 403 to the TLS 1.3 handshake of recent OpenSSL versions
+    # (3.5 in the Docker image), but accepts TLS 1.2.
+    tls12 = httpx.create_ssl_context()
+    tls12.maximum_version = ssl.TLSVersion.TLSv1_2
+    return httpx.AsyncClient(
+        transport=httpx.AsyncHTTPTransport(retries=2),
+        mounts={"https://*azatutyun.am": httpx.AsyncHTTPTransport(retries=2, verify=tls12)},
+        follow_redirects=True,
+        timeout=30,
+    )
 
 
 @dataclass

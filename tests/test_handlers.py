@@ -31,7 +31,7 @@ async def test_own_channel_label_is_escaped_once(repo):
 async def test_digest_off_message_mentions_waiting_articles(repo, queued):
     user = await repo.get_or_create_user(1)
     if queued:
-        topic = await repo.add_topic(user.id, "t", [])
+        topic = await repo.add_topic(user.id, "t")
         article, _ = await repo.upsert_article("BBC World", "t", "u", "", None)
         await repo.queue_digest_article(user.id, article.id, topic.id)
     update = MagicMock()
