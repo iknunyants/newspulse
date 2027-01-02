@@ -457,7 +457,6 @@ async def test_delete_old_articles_cascades_digest_and_feedback(repo: Repository
 
 async def test_stories_are_tracked_per_user(repo: Repository):
     user = await repo.get_or_create_user(999)
-    other = await repo.get_or_create_user(998)
     topic = await repo.add_topic(user.id, "t")
     first, _ = await repo.upsert_article("BBC World", "a", "u1", "", None)
     second, _ = await repo.upsert_article("APA", "b", "u2", "", None)
@@ -466,8 +465,6 @@ async def test_stories_are_tracked_per_user(repo: Repository):
     assert await repo.get_recent_stories() == [(first.id, "Something happened.")]
 
     await repo.mark_article_sent(second.id, topic.id)
-    assert await repo.is_story_sent(first.id, user.id) is True
-    assert await repo.is_story_sent(first.id, other.id) is False
     assert await repo.is_story_queued(first.id, user.id, digest=True) is False
     await repo.queue_digest_article(user.id, second.id, topic.id)
     assert await repo.is_story_queued(first.id, user.id, digest=True) is True

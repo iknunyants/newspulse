@@ -6,8 +6,12 @@ import pytest
 from newspulse import digest
 from newspulse.db.models import Article, Thread, Topic
 from newspulse.llm_client import LLMError
-from newspulse.matching import relevance, stories, threads
+from newspulse.matching import relevance, stories, threads, topics
 from newspulse.matching.relevance import RelevanceUnavailable
+
+
+def topic(text, scope=""):
+    return Topic(1, 1, text, True, "", scope=scope)
 
 
 def article(id=1, title="Title", source="BBC World", **kw):
@@ -19,7 +23,7 @@ def answer(monkeypatch):
     """Sets what the LLM returns; the mock is returned to inspect the prompt."""
     def set_answer(value):
         fake = AsyncMock(side_effect=[value])
-        for module in (relevance, stories, threads, digest):
+        for module in (relevance, stories, threads, topics, digest):
             monkeypatch.setattr(module, "complete", fake)
         return fake
     return set_answer
@@ -27,8 +31,9 @@ def answer(monkeypatch):
 
 async def test_relevant_topics_by_number(answer):
     fake = answer("```json\n[2]\n```")
-    found = await relevance.find_relevant_topics(article(), ["Iran", "AI  in Armenia", "iran "])
-    assert found == {"ai in armenia"}
+    ai = topic("AI  in Armenia")
+    found = await relevance.find_relevant_topics(article(), [topic("Iran"), ai, topic("iran ")])
+    assert found == {relevance.topic_key(ai)}
     prompt = fake.await_args.args[0]
     assert "2. AI in Armenia" in prompt and "3." not in prompt, "duplicates are asked once"
 
@@ -49,7 +54,7 @@ async def test_no_topics_needs_no_call(answer):
 async def test_relevance_failure_raises(answer, reply, outage):
     answer(reply)
     with pytest.raises(RelevanceUnavailable) as exc:
-        await relevance.find_relevant_topics(article(), ["a", "b"])
+        await relevance.find_relevant_topics(article(), [topic("a"), topic("b")])
     assert exc.value.outage is outage
 
 
@@ -91,8 +96,6 @@ async def test_unrelated_event_needs_no_call(answer):
 
 
 def queue():
-    def topic(text):
-        return Topic(1, 1, text, True, "")
     return [
         (article(1, "One", story_id=1), [topic("Iran")]),
         (article(2, "Two", story_id=2), [topic("Iran")]),
@@ -158,7 +161,7 @@ def test_only_threads_with_enough_stories_are_combined():
 ])
 async def test_summarise_thread_never_loses_a_story(answer, reply, overview, order):
     fake = answer(reply)
-    thread = digest.DigestThread("War", digest.group_stories(queue()))
+    thread = digest.DigestThread(1, "War", digest.group_stories(queue()))
     await digest.summarise_thread(thread, "Armenian")
     assert thread.overview == overview
     assert [s.articles[0].id for s in thread.stories] == order
@@ -176,3 +179,67 @@ async def test_improve_title(answer, reply, expected):
     fake = answer(reply)
     assert await threads.improve_title("Strike", ["A strike.", "A war."]) == expected
     assert "- A strike.\n- A war." in fake.await_args.args[0]
+
+
+async def test_same_name_with_another_scope_is_another_topic(answer):
+    fake = answer("[2]")
+    wide, narrow = topic("Iran"), topic("Iran", "only sanctions")
+    found = await relevance.find_relevant_topics(article(), [wide, narrow])
+    assert found == {relevance.topic_key(narrow)} and relevance.topic_key(wide) not in found
+    assert "1. Iran\n2. Iran (only sanctions)" in fake.await_args.args[0]
+
+
+FOLLOWED = [topic("Iran", "all news"), topic("War in Iran"), topic("Aviation")]
+
+
+async def test_propose_topic(answer):
+    fake = answer(
+        '{"name": " Middle  East", "scope": "Wars.", "covered_by": 0, "covers": [1, 2, 2, 9]}'
+    )
+    proposal = await topics.propose_topic("midle east", FOLLOWED)
+    assert proposal == topics.TopicProposal("Middle East", "Wars.", None, ["Iran", "War in Iran"])
+    assert "1. Iran (all news)\n2. War in Iran" in fake.await_args.args[0]
+
+
+async def test_change_of_a_proposal_mentions_the_first_one(answer):
+    fake = answer('{"name": "X", "scope": "Deals.", "covered_by": 3}')
+    first = topics.TopicProposal("X", "Everything.")
+    proposal = await topics.propose_topic("x", FOLLOWED, first, "only deals")
+    assert proposal.covered_by == "Aviation" and proposal.covers == []
+    prompt = fake.await_args.args[0]
+    assert "Everything." in prompt and "only deals" in prompt
+
+
+@pytest.mark.parametrize("reply", [
+    "sorry", "[]", '{"name": "X"}', '{"name": "", "scope": "x"}',
+    '{"name": "X", "scope": "%s"}' % ("x" * 300), LLMError("HTTP 402"),
+])
+async def test_unusable_proposal_raises(answer, reply):
+    answer(reply)
+    with pytest.raises(LLMError):
+        await topics.propose_topic("x", [])
+
+
+@pytest.mark.parametrize("candidates,relevant,count,exact", [
+    ([1, 3, 3, 99], {1}, 1, True),
+    ([], set(), 0, True),
+    (list(range(1, 31)), {1, 2, 3, 4, 5}, 15, False),
+])
+async def test_preview_counts_what_the_real_check_accepts(
+    answer, monkeypatch, candidates, relevant, count, exact
+):
+    answer(str(candidates))
+
+    async def check(article, all_topics):
+        return {"x"} if article.id in relevant else set()
+
+    monkeypatch.setattr(topics, "find_relevant_topics", check)
+    preview = await topics.preview_topic(topic("x"), [article(i) for i in range(1, 41)])
+    assert {a.id for a in preview.articles} == relevant
+    assert (preview.count, preview.exact) == (count, exact)
+
+
+async def test_preview_without_news_needs_no_call(answer):
+    fake = answer("[1]")
+    assert (await topics.preview_topic(topic("x"), [])).count == 0
+    fake.assert_not_awaited()

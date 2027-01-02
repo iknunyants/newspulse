@@ -7,7 +7,7 @@ from typing import AsyncIterator
 import aiosqlite
 
 from newspulse.db.migrations import init_db
-from newspulse.db.models import Article, TelegramChannel, Thread, Topic, User
+from newspulse.db.models import Article, SentMessage, TelegramChannel, Thread, Topic, User
 
 
 class Repository:
@@ -121,14 +121,15 @@ class Repository:
 
     # --- Topics ---
 
-    async def add_topic(self, user_id: int, topic_text: str) -> Topic:
+    async def add_topic(self, user_id: int, topic_text: str, scope: str = "") -> Topic:
         await self._conn.execute(
-            "INSERT INTO topics (user_id, topic_text) VALUES (?, ?)", (user_id, topic_text)
+            "INSERT INTO topics (user_id, topic_text, scope) VALUES (?, ?, ?)",
+            (user_id, topic_text, scope),
         )
         await self._commit()
         async with self._conn.execute(
             "SELECT id, user_id, topic_text, active, "
-            "created_at, paused "
+            "created_at, paused, scope "
             "FROM topics WHERE user_id = ? ORDER BY id DESC LIMIT 1",
             (user_id,),
         ) as cur:
@@ -140,6 +141,7 @@ class Repository:
             active=bool(row["active"]),
             created_at=row["created_at"],
             paused=bool(row["paused"]),
+            scope=row["scope"],
         )
 
     async def count_active_topics(self, user_id: int) -> int:
@@ -157,7 +159,7 @@ class Repository:
         if user_id is not None:
             query = (
                 "SELECT id, user_id, topic_text, active, "
-                "created_at, paused "
+                "created_at, paused, scope "
                 f"FROM topics WHERE user_id = ? AND active = 1{paused_filter}"
                 " ORDER BY id"
             )
@@ -165,7 +167,7 @@ class Repository:
         else:
             query = (
                 "SELECT id, user_id, topic_text, active, "
-                "created_at, paused "
+                "created_at, paused, scope "
                 f"FROM topics WHERE active = 1{paused_filter} ORDER BY id"
             )
             params = ()
@@ -179,6 +181,7 @@ class Repository:
                 active=bool(r["active"]),
                 created_at=r["created_at"],
                 paused=bool(r["paused"]),
+                scope=r["scope"],
             )
             for r in rows
         ]
@@ -227,7 +230,7 @@ class Repository:
     async def get_paused_topics(self, user_id: int) -> list[Topic]:
         """Get all paused (but active) topics for a user."""
         async with self._conn.execute(
-            "SELECT id, user_id, topic_text, active, created_at, paused "
+            "SELECT id, user_id, topic_text, active, created_at, paused, scope "
             "FROM topics WHERE user_id = ? AND active = 1 AND paused = 1 "
             "ORDER BY id",
             (user_id,),
@@ -240,6 +243,7 @@ class Repository:
                 active=bool(r["active"]),
                 created_at=r["created_at"],
                 paused=bool(r["paused"]),
+                scope=r["scope"],
             )
             for r in rows
         ]
@@ -348,6 +352,15 @@ class Repository:
         ) as cur:
             return [Article(**r) for r in await cur.fetchall()]
 
+    async def get_recent_articles(self, hours: int) -> list[Article]:
+        """All articles of the last hours, latest first."""
+        async with self._conn.execute(
+            f"SELECT {self._ARTICLE_COLS} FROM articles "
+            "WHERE created_at >= datetime('now', ? || ' hours') ORDER BY id DESC",
+            (f"-{hours}",),
+        ) as cur:
+            return [Article(**r) for r in await cur.fetchall()]
+
     async def mark_article_matched(self, article_id: int) -> None:
         await self._conn.execute(
             "UPDATE articles SET needs_match = 0 WHERE id = ?", (article_id,)
@@ -401,16 +414,6 @@ class Repository:
             (f"-{hours}",),
         ) as cur:
             return [(r["id"], r["event"]) for r in await cur.fetchall()]
-
-    async def is_story_sent(self, story_id: int, user_id: int) -> bool:
-        """Whether the user already received an article of the story, or has one queued."""
-        async with self._conn.execute(
-            "SELECT 1 FROM sent_articles s "
-            "JOIN topics t ON t.id = s.topic_id JOIN articles a ON a.id = s.article_id "
-            "WHERE a.story_id = ? AND t.user_id = ? LIMIT 1",
-            (story_id, user_id),
-        ) as cur:
-            return await cur.fetchone() is not None
 
     async def is_story_queued(self, story_id: int, user_id: int, digest: bool) -> bool:
         """Whether the user's next digest (or else thread update) will contain the story."""
@@ -552,6 +555,81 @@ class Repository:
         await self._conn.execute("DELETE FROM thread_queue WHERE user_id = ?", (user_id,))
         await self._commit()
 
+    # --- Sent messages ---
+
+    async def save_message(
+        self, user_id: int, message: SentMessage, stories: list[tuple[int, int | None]]
+    ) -> None:
+        """Remember a message and the (story_id, thread_id) pairs it stands for."""
+        await self._conn.execute(
+            "INSERT INTO sent_messages (user_id, message_id, text, markup_json) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE "
+            "SET text = excluded.text, markup_json = excluded.markup_json",
+            (user_id, message.message_id, message.text, message.markup_json),
+        )
+        await self._conn.executemany(
+            "INSERT OR REPLACE INTO message_stories "
+            "(user_id, message_id, position, story_id, thread_id) VALUES (?, ?, ?, ?, ?)",
+            [(user_id, message.message_id, i, *story) for i, story in enumerate(stories)],
+        )
+        await self._commit()
+
+    async def get_story_message(self, user_id: int, story_id: int) -> SentMessage | None:
+        """The last message that told the user about the story."""
+        async with self._conn.execute(
+            "SELECT m.message_id, m.text, m.markup_json FROM message_stories s "
+            "JOIN sent_messages m ON m.user_id = s.user_id AND m.message_id = s.message_id "
+            "WHERE s.user_id = ? AND s.story_id = ? ORDER BY m.message_id DESC LIMIT 1",
+            (user_id, story_id),
+        ) as cur:
+            row = await cur.fetchone()
+        return SentMessage(**row) if row else None
+
+    async def update_message(self, user_id: int, message_id: int, text: str) -> None:
+        await self._conn.execute(
+            "UPDATE sent_messages SET text = ? WHERE user_id = ? AND message_id = ?",
+            (text, user_id, message_id),
+        )
+        await self._commit()
+
+    async def remove_message_markup(self, user_id: int, message_id: int) -> None:
+        await self._conn.execute(
+            "UPDATE sent_messages SET markup_json = NULL WHERE user_id = ? AND message_id = ?",
+            (user_id, message_id),
+        )
+        await self._commit()
+
+    async def get_story_articles(
+        self, user_id: int, story_id: int
+    ) -> list[tuple[Article, list[Topic]]]:
+        """The story's articles the user was told about, with the topics they match."""
+        async with self._conn.execute(
+            f"SELECT {self._QUEUE_COLS} FROM articles a "
+            "JOIN sent_articles s ON s.article_id = a.id "
+            "JOIN topics t ON t.id = s.topic_id AND t.user_id = ? "
+            "WHERE a.story_id = ? ORDER BY a.id, t.id",
+            (user_id, story_id),
+        ) as cur:
+            return self._group_queue(await cur.fetchall())
+
+    async def get_message_thread(
+        self, user_id: int, message_id: int, thread_id: int
+    ) -> list[tuple[Article, list[Topic]]]:
+        """Articles of all stories a message stands for in a thread, in its order.
+
+        Includes sources that came after the message.
+        """
+        async with self._conn.execute(
+            f"SELECT {self._QUEUE_COLS} FROM message_stories m "
+            "JOIN articles a ON a.story_id = m.story_id "
+            "JOIN sent_articles s ON s.article_id = a.id "
+            "JOIN topics t ON t.id = s.topic_id AND t.user_id = m.user_id "
+            "WHERE m.user_id = ? AND m.message_id = ? AND m.thread_id = ? "
+            "ORDER BY m.position, a.id, t.id",
+            (user_id, message_id, thread_id),
+        ) as cur:
+            return self._group_queue(await cur.fetchall())
+
     # --- Scrape log ---
 
     async def get_last_scrape_time(self, source: str) -> str | None:
@@ -669,7 +747,7 @@ class Repository:
         "a.id, a.url_hash, a.source, a.title, a.url, a.summary, a.published_at, a.created_at,"
         " a.content, a.forwarded_from, a.story_id, a.event, a.thread_id,"
         " t.id as t_id, t.user_id as t_user_id, t.topic_text, t.active,"
-        " t.created_at as t_created, t.paused"
+        " t.created_at as t_created, t.paused, t.scope"
     )
 
     async def get_digest_queue(
@@ -710,6 +788,7 @@ class Repository:
                     active=bool(r["active"]),
                     created_at=r["t_created"],
                     paused=bool(r["paused"]),
+                    scope=r["scope"],
                 )
             )
         return list(grouped.values())
@@ -729,16 +808,18 @@ class Repository:
         )
         await self._commit()
 
-    async def find_duplicate_sources(self, article: Article, window_minutes: int) -> set[str]:
-        """Sources that carried the same text within the window before this article."""
+    async def find_repost_story(self, article: Article, window_minutes: int) -> int | None:
+        """Story of an article with the same text from within the window before this one."""
         if not article.content_hash:
-            return set()
+            return None
         async with self._conn.execute(
-            "SELECT DISTINCT source FROM articles "
-            "WHERE content_hash = ? AND id < ? AND created_at >= datetime(?, ? || ' minutes')",
+            "SELECT story_id FROM articles WHERE content_hash = ? AND id < ? "
+            "AND created_at >= datetime(?, ? || ' minutes') AND story_id IS NOT NULL "
+            "ORDER BY id LIMIT 1",
             (article.content_hash, article.id, article.created_at, f"-{window_minutes}"),
         ) as cur:
-            return {r["source"] for r in await cur.fetchall()}
+            row = await cur.fetchone()
+        return row["story_id"] if row else None
 
     # --- Telegram channels ---
 
@@ -883,6 +964,13 @@ class Repository:
             (f"-{days}",),
         )
         # Threads go with their last article
+        old_messages = "sent_at < datetime('now', ? || ' days')"
+        await self._conn.execute(
+            "DELETE FROM message_stories WHERE (user_id, message_id) IN "
+            f"(SELECT user_id, message_id FROM sent_messages WHERE {old_messages})",
+            (f"-{days}",),
+        )
+        await self._conn.execute(f"DELETE FROM sent_messages WHERE {old_messages}", (f"-{days}",))
         in_use = "SELECT thread_id FROM articles WHERE thread_id IS NOT NULL"
         await self._conn.execute(f"DELETE FROM thread_messages WHERE thread_id NOT IN ({in_use})")
         await self._conn.execute(f"DELETE FROM threads WHERE id NOT IN ({in_use})")

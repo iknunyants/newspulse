@@ -15,6 +15,8 @@
 | A7 | Quiet Hours | ☐ Pending |
 | A8 | Reactivate Topics on Return | ✅ Done |
 | A9 | Event Threads | ✅ Done |
+| A10 | Guided Topic Creation | ✅ Done |
+| A11 | No Lost Sources | ✅ Done |
 
 ### B. Backend / Pipeline
 
@@ -44,7 +46,7 @@
 | D1 | Unit Tests for Core Logic | ✅ Done |
 | D2 | Scheduler Pipeline Test | ✅ Done |
 
-**16 done, 5 pending, 1 dropped.**
+**18 done, 5 pending, 1 dropped.**
 
 ---
 
@@ -67,6 +69,10 @@
 - [x] **A8. Reactivate Topics on Return** — When a user who previously blocked the bot returns via `/start`, all their deactivated topics are automatically reactivated with a welcome-back message.
 
 - [x] **A9. Event Threads** — Stories about one ongoing event form a thread. When it gets busy, its stories arrive as one hourly update (overview and main headlines) instead of one message each; turning points are still sent at once. Digests show a thread as a single entry.
+
+- [x] **A10. Guided Topic Creation** — The bot turns the user's words into a name and description, warns about overlapping topics and previews matching news of the last 2 days. Users can add it, ask for changes or keep their own words.
+
+- [x] **A11. No Lost Sources** — Later sources of a story are added to the message the user already has, without a notification. A button under thread updates and digests lists all stories with all sources.
 
 ## B. Backend / Pipeline
 

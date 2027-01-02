@@ -28,6 +28,7 @@ class DigestStory:
 class DigestThread:
     """Several stories about one ongoing event, shown together."""
 
+    thread_id: int
     title: str
     stories: list[DigestStory]
     overview: str = ""
@@ -72,7 +73,8 @@ def group_threads(stories: list[DigestStory], titles: dict[int, str]) -> list[Di
         if len(siblings) < DIGEST_THREAD_STORIES:
             entries.append(story)
         elif story is siblings[0]:
-            entries.append(DigestThread(titles[story.articles[0].thread_id], siblings))
+            thread_id = story.articles[0].thread_id
+            entries.append(DigestThread(thread_id, titles[thread_id], siblings))
     return entries
 
 

@@ -179,6 +179,34 @@ async def init_db(conn: aiosqlite.Connection) -> None:
         "  PRIMARY KEY (user_id, thread_id)"
         ")"
     )
+    # Messages users got, so that later sources of their stories can be added to them
+    await conn.execute(
+        "CREATE TABLE IF NOT EXISTS sent_messages ("
+        "  user_id INTEGER NOT NULL REFERENCES users(id),"
+        "  message_id INTEGER NOT NULL,"
+        "  text TEXT NOT NULL,"
+        "  markup_json TEXT,"
+        "  sent_at TEXT NOT NULL DEFAULT (datetime('now')),"
+        "  PRIMARY KEY (user_id, message_id)"
+        ")"
+    )
+    # All stories a message stands for, also those it only counts ("and 9 more").
+    # thread_id is set if the message shows the story as part of a thread.
+    await conn.execute(
+        "CREATE TABLE IF NOT EXISTS message_stories ("
+        "  user_id INTEGER NOT NULL,"
+        "  message_id INTEGER NOT NULL,"
+        "  position INTEGER NOT NULL,"
+        "  story_id INTEGER NOT NULL,"
+        "  thread_id INTEGER,"
+        "  PRIMARY KEY (user_id, message_id, position),"
+        "  FOREIGN KEY (user_id, message_id) REFERENCES sent_messages(user_id, message_id)"
+        ")"
+    )
+    await conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_message_stories_story "
+        "ON message_stories(user_id, story_id)"
+    )
     for col_sql in [
         "ALTER TABLE articles ADD COLUMN forwarded_from TEXT",
         "ALTER TABLE articles ADD COLUMN media_url TEXT",
@@ -193,6 +221,7 @@ async def init_db(conn: aiosqlite.Connection) -> None:
         "ALTER TABLE articles ADD COLUMN major INTEGER NOT NULL DEFAULT 0",
         # 1 = deactivated because the user blocked the bot (not removed by the user)
         "ALTER TABLE topics ADD COLUMN auto_deactivated INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE topics ADD COLUMN scope TEXT NOT NULL DEFAULT ''",
     ]:
         try:
             await conn.execute(col_sql)

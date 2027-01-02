@@ -93,7 +93,7 @@ async def test_llm_outage_is_reported(env, monkeypatch):
         AsyncMock(side_effect=RelevanceUnavailable("HTTP 402: no credits", outage=True)),
     )
     health = HealthMonitor()
-    for _ in range(3):
+    for _ in range(scheduler.LLM_ALERT_CYCLES + 1):
         await scheduler.scrape_and_notify(repo, bot, health)
     assert len(alerts(bot)) == 1 and "402" in alerts(bot)[0]
 

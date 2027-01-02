@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -23,6 +24,16 @@ SUPPORTED_LANGUAGES: dict[str, str] = {
     "en": "English",
     "hy": "Հայերեն",
 }
+
+
+def follows_source(source: str, languages: list[str], sources: Collection[str] | None) -> bool:
+    """Whether a user with these settings gets news from the source (None = all sources)."""
+    if source.startswith("tg:"):
+        # Channels need explicit opt-in and bypass the language filter
+        return sources is not None and source in sources
+    if SOURCE_LANGUAGES.get(source, "en") not in languages:
+        return False
+    return sources is None or source in sources
 
 
 def get_all_source_names() -> list[str]:

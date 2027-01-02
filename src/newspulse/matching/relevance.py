@@ -3,13 +3,27 @@ import json
 import logging
 
 from newspulse.config import settings
-from newspulse.db.models import Article
+from newspulse.db.models import Article, Topic
 from newspulse.llm_client import LLMError, complete, parse_json
 
 logger = logging.getLogger(__name__)
 
 # How much of the article body is sent to the LLM
 MATCH_TEXT_CHARS = 1000
+
+
+RELEVANCE_RULES = (
+    "- The topic must be a main subject of the article. A passing mention, a "
+    "person's nationality or the location of an unrelated event is not enough.\n"
+    "- A topic that combines two subjects, like \"X and Y\" or \"X in Y\", needs "
+    "both of them in the article.\n"
+    "- A topic that is a country covers its politics, economy, wars, diplomacy and "
+    "society. A topic that is a person covers what they say and do, and reactions "
+    "to it.\n"
+    "- Some topics have a description in brackets. It only gives examples: an article that "
+    "fits the name of the topic counts even if the description doesn't mention its kind of "
+    "news. Only what the description explicitly excludes doesn't count.\n"
+)
 
 
 class RelevanceUnavailable(Exception):
@@ -24,9 +38,14 @@ class RelevanceUnavailable(Exception):
         self.outage = outage
 
 
-def topic_key(topic_text: str) -> str:
+def describe_topic(topic: Topic) -> str:
+    name = " ".join(topic.topic_text.split())
+    return f"{name} ({topic.scope})" if topic.scope else name
+
+
+def topic_key(topic: Topic) -> str:
     """Topics that differ only in case or spacing are checked once."""
-    return " ".join(topic_text.split()).casefold()
+    return describe_topic(topic).casefold()
 
 
 def article_prompt(article: Article) -> str:
@@ -34,13 +53,13 @@ def article_prompt(article: Article) -> str:
     return f"Article title: {article.title}\nArticle text: {text}"
 
 
-async def find_relevant_topics(article: Article, topic_texts: list[str]) -> set[str]:
+async def find_relevant_topics(article: Article, all_topics: list[Topic]) -> set[str]:
     """Check one article against all topics in a single LLM call.
 
     Returns the topic_key of each relevant topic. Raises RelevanceUnavailable if
     there is no answer.
     """
-    topics = list({topic_key(t): " ".join(t.split()) for t in topic_texts}.items())
+    topics = list({topic_key(t): describe_topic(t) for t in all_topics}.items())
     if not topics:
         return set()
 
@@ -51,14 +70,7 @@ async def find_relevant_topics(article: Article, topic_texts: list[str]) -> set[
         f"{article_prompt(article)}\n\n"
         f"Topics:\n{numbered}\n\n"
         "Which topics is this article about? A topic counts only if someone following it "
-        "would expect this article in their feed:\n"
-        "- The topic must be a main subject of the article. A passing mention, a "
-        "person's nationality or the location of an unrelated event is not enough.\n"
-        "- A topic that combines two subjects, like \"X and Y\" or \"X in Y\", needs "
-        "both of them in the article.\n"
-        "- A topic that is a country covers its politics, economy, wars, diplomacy and "
-        "society. A topic that is a person covers what they say and do, and reactions "
-        "to it.\n\n"
+        f"would expect this article in their feed:\n{RELEVANCE_RULES}\n"
         "Return ONLY a JSON array with the numbers of the matching topics, for example "
         "[2, 5], or [] if none match."
     )

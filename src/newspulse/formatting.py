@@ -5,12 +5,22 @@ import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from newspulse.db.models import Article
     from newspulse.digest import DigestEntry, DigestStory, DigestThread
 
 # Stories shown with a summary in a digest; the others are listed as headlines
 DIGEST_TOP_STORIES = 10
 # Stories listed under the overview of a thread
 THREAD_HEADLINES = 5
+# Sources linked per headline there
+THREAD_LINKS = 3
+# Stories per page of the full list behind "Show all"
+PAGE_STORIES = 10
+
+MAX_MESSAGE_LENGTH = 4096
+
+READ_ARTICLE = "[Read article]("
+ALSO_REPORTED = "➕ *Also reported by*"
 
 _MD_SPECIAL = r"\_*[]()~`>#+-=|{}.!"
 
@@ -76,7 +86,7 @@ def format_notification(
     else:
         parts.append(f"📰 _{escape_md(source)}_")
 
-    parts.append(f"[Read article]({escape_url(url)})")
+    parts.append(f"{READ_ARTICLE}{escape_url(url)})")
 
     return "\n\n".join(parts)
 
@@ -86,18 +96,47 @@ def source_name(source: str) -> str:
     return "@" + source[3:] if source.startswith("tg:") else source
 
 
-def _source_links(story: DigestStory, limit: int = 5) -> str:
-    by_source = {a.source: a.url for a in reversed(story.articles)}  # first article wins
-    sources = list(dict.fromkeys(a.source for a in story.articles))
-    return " · ".join(
-        f"[{escape_md(source_name(s))}]({escape_url(by_source[s])})" for s in sources[:limit]
-    )
+def _source_link(article: Article, earlier: list[Article]) -> str:
+    """Link to an article; further ones of the same source are numbered."""
+    name = source_name(article.source)
+    number = 1 + sum(a.source == article.source for a in earlier)
+    label = f"{name} {number}" if number > 1 else name
+    return f"[{escape_md(label)}]({escape_url(article.url)})"
+
+
+def _source_links(story: DigestStory, limit: int | None = None) -> str:
+    links = [_source_link(a, story.articles[:i]) for i, a in enumerate(story.articles)]
+    return " · ".join(links[:limit])
+
+
+def add_source(text: str, article: Article, earlier: list[Article]) -> str:
+    """Add another source of a story to a message that was already sent.
+
+    earlier are the story's articles the user knows. The text stays the same if the
+    message doesn't show the story, only counts it.
+    """
+    link = _source_link(article, earlier)
+    if READ_ARTICLE in text:
+        if ALSO_REPORTED not in text:
+            text += f"\n\n{ALSO_REPORTED}"
+        return f"{text}\n• {link}: {escape_md(_truncate(article.title, 200))}"
+    ends = [
+        text.index(url) + len(url)
+        for a in earlier
+        if (url := f"]({escape_url(a.url)})") in text
+    ]
+    return f"{text[:max(ends)]} · {link}{text[max(ends):]}" if ends else text
+
+
+def visible_length(text: str) -> int:
+    """Length as Telegram counts it for its limit: without link URLs and escapes."""
+    return len(re.sub(r"\\(.)", r"\1", re.sub(r"\]\((?:\\.|[^)\\])*\)", "]", text)))
 
 
 def _thread_body(thread: DigestThread) -> str:
     """The overview of a thread and its first headlines."""
     headlines = [
-        f"• {escape_md(_truncate(s.articles[0].title, 200))} — {_source_links(s, limit=3)}"
+        f"• {escape_md(_truncate(s.articles[0].title, 200))} — {_source_links(s, THREAD_LINKS)}"
         for s in thread.stories[:THREAD_HEADLINES]
     ]
     more = len(thread.stories) - len(headlines)
@@ -113,6 +152,26 @@ def format_thread_update(thread: DigestThread) -> str:
     return (
         f"🧵 *{escape_md(thread.title)}*\n_{len(thread.stories)} new stories_\n\n"
         f"{_thread_body(thread)}\n\n🏷 _{topics}_"
+    )
+
+
+def hides_something(thread: DigestThread) -> bool:
+    """Whether a thread has stories or sources that its message doesn't show."""
+    return len(thread.stories) > THREAD_HEADLINES or any(
+        len(s.articles) > THREAD_LINKS for s in thread.stories
+    )
+
+
+def format_story_page(title: str, stories: list[DigestStory], page: int) -> str:
+    """One page of the full list of a thread's stories, with all their sources."""
+    pages = -(-len(stories) // PAGE_STORIES)
+    lines = [
+        f"{i}\\. {escape_md(_truncate(s.articles[0].title, 200))} — {_source_links(s)}"
+        for i, s in enumerate(stories, 1)
+    ][page * PAGE_STORIES : (page + 1) * PAGE_STORIES]
+    return (
+        f"📋 *{escape_md(title)}*\n_All {len(stories)} stories, page {page + 1} of {pages}_\n\n"
+        + "\n".join(lines)
     )
 
 

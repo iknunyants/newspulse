@@ -43,11 +43,13 @@ from newspulse.bot.handlers import (
     remove_topic_callback,
     resume_topic_callback,
     resume_topic_command,
+    show_all_callback,
     sources_command,
     src_done_callback,
     src_toggle_callback,
     start,
     stats_command,
+    topic_draft_callback,
 )
 from newspulse.config import Settings
 from newspulse.db.repository import Repository
@@ -140,9 +142,11 @@ def create_app(settings: Settings, repo: Repository) -> Application:
     app.add_handler(MessageHandler(filters.Regex("^📬 Digest$"), digest_command))
     app.add_handler(MessageHandler(filters.Regex("^❓ Help$"), help_command))
     app.add_handler(CallbackQueryHandler(feedback_callback, pattern=r"^fb:"))
+    app.add_handler(CallbackQueryHandler(show_all_callback, pattern=r"^all:"))
     app.add_handler(CallbackQueryHandler(remove_topic_callback, pattern=r"^remove:"))
     app.add_handler(CallbackQueryHandler(pause_topic_callback, pattern=r"^pause:"))
     app.add_handler(CallbackQueryHandler(resume_topic_callback, pattern=r"^resume:"))
+    app.add_handler(CallbackQueryHandler(topic_draft_callback, pattern=r"^topic:"))
     app.add_handler(CallbackQueryHandler(confirm_add_callback, pattern=r"^confirm_add:"))
     app.add_handler(CallbackQueryHandler(action_callback, pattern=r"^action:"))
     app.add_handler(CallbackQueryHandler(lang_toggle_callback, pattern=r"^lang_toggle:"))

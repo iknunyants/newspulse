@@ -18,8 +18,8 @@ from newspulse.scrapers.base import ScrapedArticle
 from newspulse.scrapers.rss import RssScraper
 
 
-def all_topics(article, topic_texts):
-    return {relevance.topic_key(t) for t in topic_texts}
+def all_topics(article, topics):
+    return {relevance.topic_key(t) for t in topics}
 
 
 @pytest.fixture
@@ -36,9 +36,10 @@ MESSAGE = MagicMock(message_id=1)
 def bot():
     """Telegram gives every message its own ID."""
     ids = itertools.count(101)
-    return MagicMock(send_message=AsyncMock(
-        side_effect=lambda **_: MagicMock(message_id=next(ids))
-    ))
+    return MagicMock(
+        send_message=AsyncMock(side_effect=lambda **_: MagicMock(message_id=next(ids))),
+        edit_message_text=AsyncMock(),
+    )
 
 
 @pytest.fixture
@@ -177,6 +178,11 @@ async def test_same_story_is_sent_once_per_user(repo, bot, llm, monkeypatch):
     sent = [(c.kwargs["chat_id"], c.kwargs["text"]) for c in bot.send_message.await_args_list]
     assert [chat_id for chat_id, _ in sent] == [1, 2]
     assert "BBC World" in sent[0][1] and "APA" in sent[1][1]
+    # The second article from BBC World is added to both messages
+    edits = {c.kwargs["chat_id"]: c.kwargs for c in bot.edit_message_text.await_args_list}
+    assert edits[1]["message_id"] == 101
+    assert "• [BBC World 2](https://e.com/3): Armenia news" in edits[1]["text"]
+    assert 2 not in edits, "user 2 doesn't follow BBC World"
 
 
 async def test_digest_lists_a_story_once_with_all_sources(repo, bot, llm, monkeypatch):
@@ -197,9 +203,11 @@ async def test_digest_lists_a_story_once_with_all_sources(repo, bot, llm, monkey
     assert "[BBC World](https://e.com/1) · [APA](https://e.com/2)" in text
     assert "2\\." not in text
 
-    # The story was in a digest already, so a late article about it isn't queued again
+    # The story was in a digest already, so a late article is added there
     await run(repo, bot, monkeypatch, scraped("https://e.com/3"))
     assert await repo.get_digest_queue(user.id) == []
+    edit = bot.edit_message_text.await_args.kwargs
+    assert "[APA](https://e.com/2) · [BBC World 2](https://e.com/3)" in edit["text"]
 
 
 async def test_unusable_description_still_delivers(repo, bot, llm, monkeypatch):
@@ -246,6 +254,8 @@ async def test_channel_repost_sent_once_only_to_followers_of_both(repo, bot, llm
     ]
     await run(repo, bot, monkeypatch, *posts)
     assert sorted(c.kwargs["chat_id"] for c in bot.send_message.await_args_list) == [1, 2]
+    [edit] = bot.edit_message_text.await_args_list
+    assert edit.kwargs["chat_id"] == 1 and "[@b](https://t.me/b/1)" in edit.kwargs["text"]
 
 
 async def test_forward_all_works_in_outage_without_duplicate(repo, bot, llm, monkeypatch):
@@ -469,3 +479,67 @@ async def test_growing_thread_gets_a_fitting_name(repo, bot, one_thread, monkeyp
         await run(repo, bot, monkeypatch, *stories(n))
         names.append((await repo.get_active_threads())[0].title)
     assert names == ["The War"] * 2 + ["Name for 3"] * 3 + ["Name for 6"] * 2
+
+
+def same_story(monkeypatch):
+    """Later articles repeat the first story."""
+    scheduler.find_same_story.side_effect = lambda event, known: known[0][0] if known else None
+
+
+async def test_edit_keeps_buttons_and_collects_sources(repo, bot, llm, monkeypatch):
+    user, _ = await add_user(repo)
+    same_story(monkeypatch)
+    await run(repo, bot, monkeypatch, scraped("https://e.com/1"))
+    await run(repo, bot, monkeypatch, scraped("https://e.com/2"))
+    await repo.remove_message_markup(user.id, 101)  # the user voted
+    await run(repo, bot, monkeypatch, scraped("https://e.com/3"))
+    first, second = [c.kwargs for c in bot.edit_message_text.await_args_list]
+    assert first["reply_markup"].inline_keyboard[0][0].callback_data.startswith("fb:1:")
+    assert second["reply_markup"] is None
+    assert "e.com/2" in second["text"] and "e.com/3" in second["text"]
+    await run(repo, bot, monkeypatch)
+    assert bot.edit_message_text.await_count == 2
+
+
+@pytest.mark.parametrize("error,edits", [
+    (TimedOut(), 2),  # tried again in the next cycle
+    (BadRequest("Message to edit not found"), 1),
+])
+async def test_failed_edit(repo, bot, llm, monkeypatch, error, edits):
+    await add_user(repo)
+    same_story(monkeypatch)
+    await run(repo, bot, monkeypatch, scraped("https://e.com/1"))
+    bot.edit_message_text.side_effect = [error, None]
+    await run(repo, bot, monkeypatch, scraped("https://e.com/2"))
+    await run(repo, bot, monkeypatch)
+    assert bot.edit_message_text.await_count == edits
+    assert bot.send_message.await_count == 1
+
+
+async def test_show_all_has_every_story_and_late_sources(repo, bot, one_thread, monkeypatch):
+    user, _ = await add_user(repo)
+    await run(repo, bot, monkeypatch, *stories(*range(15)))
+    await make_due(repo)
+    await run(repo, bot, monkeypatch)
+    update = sent(bot)[-1]
+    assert "and 7 more" in update["text"]
+    [[button]] = update["reply_markup"].inline_keyboard
+    assert button.text == "📋 All 12 stories: The War"
+    _, _, thread_id, _ = button.callback_data.split(":")
+
+    hidden = (await repo.get_recent_stories())[-1][0]
+    scheduler.find_same_story.return_value = hidden
+    await run(repo, bot, monkeypatch, scraped("https://e.com/late"))
+    bot.edit_message_text.assert_not_awaited()
+    listed = await repo.get_message_thread(user.id, 104, int(thread_id))
+    assert len({a.story_id for a, _ in listed}) == 12
+    assert "https://e.com/late" in {a.url for a, _ in listed}
+
+
+async def test_source_of_a_story_without_known_message_is_sent(repo, bot, llm, monkeypatch):
+    await add_user(repo)
+    same_story(monkeypatch)
+    await run(repo, bot, monkeypatch, scraped("https://e.com/1"))
+    await repo._conn.execute("DELETE FROM message_stories")  # as before messages were stored
+    await run(repo, bot, monkeypatch, scraped("https://e.com/2"))
+    assert bot.send_message.await_count == 2

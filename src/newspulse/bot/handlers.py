@@ -1,22 +1,37 @@
+import asyncio
+import datetime
 import json
 import logging
+from dataclasses import dataclass
 
 import httpx
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
+    Message,
     ReplyKeyboardMarkup,
     Update,
 )
 from telegram.ext import ContextTypes, ConversationHandler
 
 from newspulse.config import settings
+from newspulse.db.models import Article, Topic, User
 from newspulse.db.repository import Repository
+from newspulse.digest import group_stories
+from newspulse.formatting import PAGE_STORIES, escape_url, format_story_page, source_name
 from newspulse.formatting import escape_md as _esc
+from newspulse.llm_client import LLMError
+from newspulse.matching.topics import (
+    TopicPreview,
+    TopicProposal,
+    preview_topic,
+    propose_topic,
+)
 from newspulse.scrapers import (
     SOURCE_LANGUAGES,
     SUPPORTED_LANGUAGES,
+    follows_source,
     get_all_source_names,
     get_all_source_names_with_channels,
 )
@@ -27,6 +42,10 @@ logger = logging.getLogger(__name__)
 # ConversationHandler states
 WAITING_FOR_TOPIC = 0
 WAITING_FOR_CHANNEL = 1
+
+PREVIEW_DAYS = 2  # how far back the preview of a new topic looks
+SUGGESTION_TIMEOUT = 45  # seconds
+SUGGESTIONS_PER_DAY = 30  # per user
 
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
@@ -289,30 +308,206 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(HELP, parse_mode="MarkdownV2", reply_markup=MAIN_KEYBOARD)
 
 
-async def _do_add_topic(
-    topic_text: str,
+@dataclass
+class _TopicDraft:
+    """A suggested topic that waits for the user's decision."""
+
+    request: str  # the user's own words
+    proposal: TopicProposal | None  # None if the LLM couldn't help
+
+
+def _topic_drafts(context: ContextTypes.DEFAULT_TYPE) -> dict[int, _TopicDraft]:
+    """The user's open drafts, by ID of the message that shows them."""
+    return context.user_data.setdefault("topic_drafts", {})
+
+
+def _may_suggest(context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Count a suggestion; False once the user had too many today, as each costs money."""
+    today = datetime.date.today()
+    day, count = context.user_data.get("suggestions", (today, 0))
+    count = count + 1 if day == today else 1
+    context.user_data["suggestions"] = (today, count)
+    return count <= SUGGESTIONS_PER_DAY
+
+
+async def _has_room_for_topic(
+    user: User, chat_id: int, context: ContextTypes.DEFAULT_TYPE
+) -> bool:
+    count = await _get_repo(context).count_active_topics(user.id)
+    if count < settings.max_topics_per_user:
+        return True
+    await context.bot.send_message(
+        chat_id,
+        f"You already have {count} active topics \\(max {settings.max_topics_per_user}\\)\\. "
+        "Remove one with /remove\\_topic first\\.",
+        parse_mode="MarkdownV2",
+    )
+    return False
+
+
+async def _suggest_topic(
+    request: str,
     user_telegram_id: int,
     chat_id: int,
     context: ContextTypes.DEFAULT_TYPE,
+    previous: TopicProposal | None = None,
+    change: str = "",
 ) -> None:
-    repo = _get_repo(context)
-    user = await repo.get_or_create_user(user_telegram_id)
+    """Start to prepare a topic from the user's words, or to change the previous proposal."""
+    user = await _get_repo(context).get_or_create_user(user_telegram_id)
+    if not await _has_room_for_topic(user, chat_id, context):
+        return
+    message = await context.bot.send_message(chat_id, "⏳ Preparing your topic…")
+    # In the background, because the bot handles one update at a time
+    context.application.create_task(
+        _prepare_suggestion(request[:300], user, message, context, previous, change[:300])
+    )
 
-    count = await repo.count_active_topics(user.id)
-    if count >= settings.max_topics_per_user:
-        await context.bot.send_message(
-            chat_id,
-            f"You already have {count} active topics \\(max {settings.max_topics_per_user}\\)\\. "
-            "Remove one with /remove\\_topic first\\.",
+
+async def _prepare_suggestion(
+    request: str,
+    user: User,
+    message: Message,
+    context: ContextTypes.DEFAULT_TYPE,
+    previous: TopicProposal | None,
+    change: str,
+) -> None:
+    """Show a suggested name and description, then also what it would have brought."""
+    repo = _get_repo(context)
+    drafts = _topic_drafts(context)
+    proposal = None
+    if _may_suggest(context):
+        try:
+            async with asyncio.timeout(SUGGESTION_TIMEOUT):
+                proposal = await propose_topic(
+                    request,
+                    await repo.get_active_topics(user.id, include_paused=True),
+                    previous,
+                    change,
+                )
+        except (LLMError, TimeoutError) as e:
+            logger.error("No suggestion for topic %r: %s", request, e)
+    drafts[message.message_id] = _TopicDraft(request, proposal)
+    if proposal is None:
+        await message.edit_text(
+            f"I can't prepare a suggestion right now\\. Add *{_esc(request)}* as you typed it?",
             parse_mode="MarkdownV2",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ Add", callback_data="topic:typed"),
+                InlineKeyboardButton("✖ Cancel", callback_data="topic:cancel"),
+            ]]),
         )
         return
 
-    topic = await repo.add_topic(user.id, topic_text)
+    text = _proposal_text(proposal)
+    await message.edit_text(
+        f"{text}\n\n🔎 _Looking for matching news…_",
+        parse_mode="MarkdownV2",
+        reply_markup=_PROPOSAL_KEYBOARD,
+    )
+    topic = Topic(0, user.id, proposal.name, True, "", scope=proposal.scope)
+    try:
+        async with asyncio.timeout(SUGGESTION_TIMEOUT):
+            preview = await preview_topic(topic, await _news_for_preview(repo, user))
+        text += f"\n\n{_preview_text(preview)}"
+    except (LLMError, TimeoutError) as e:
+        logger.error("No preview for topic %r: %s", proposal.name, e)
+    if message.message_id in drafts:  # the user hasn't decided in the meantime
+        await message.edit_text(
+            text,
+            parse_mode="MarkdownV2",
+            reply_markup=_PROPOSAL_KEYBOARD,
+            disable_web_page_preview=True,
+        )
 
-    await context.bot.send_message(
-        chat_id,
-        f"✅ Topic added: *{_esc(topic.topic_text)}*",
+
+async def _news_for_preview(repo: Repository, user: User) -> list[Article]:
+    """The latest article of each recent story from the user's sources."""
+    languages = json.loads(user.languages_json)
+    sources = json.loads(user.sources_json) if user.sources_json else None
+    stories: dict[int, Article] = {}
+    for article in await repo.get_recent_articles(PREVIEW_DAYS * 24):
+        if follows_source(article.source, languages, sources):
+            stories.setdefault(article.story_id or article.id, article)
+    return list(stories.values())
+
+
+def _proposal_text(proposal: TopicProposal) -> str:
+    parts = [f"🏷 *{_esc(proposal.name)}*\n{_esc(proposal.scope)}"]
+    if proposal.covered_by:
+        parts.append(
+            f"ℹ️ You already follow *{_esc(proposal.covered_by)}*, which includes this\\. "
+            "You'll get the same news without adding it\\."
+        )
+    if proposal.covers:
+        names = ", ".join(f"*{_esc(name)}*" for name in proposal.covers)
+        parts.append(f"ℹ️ This includes {names}, which you already follow\\.")
+    return "\n\n".join(parts)
+
+
+def _preview_text(preview: TopicPreview) -> str:
+    if not preview.count:
+        return (
+            f"🔎 No matching news in the last {PREVIEW_DAYS} days\\. "
+            "That can be normal for a narrow topic\\."
+        )
+    number = f"{'' if preview.exact else 'about '}{preview.count}"
+    lines = [f"🔎 *Last {PREVIEW_DAYS} days:* {number} stor{'y' if number == '1' else 'ies'}"]
+    lines += [
+        f"• {_esc(a.title[:150])} — [{_esc(source_name(a.source))}]({escape_url(a.url)})"
+        for a in preview.articles[:5]
+    ]
+    return "\n".join(lines)
+
+
+_PROPOSAL_KEYBOARD = InlineKeyboardMarkup([
+    [
+        InlineKeyboardButton("✅ Add", callback_data="topic:add"),
+        InlineKeyboardButton("✏️ Change", callback_data="topic:change"),
+    ],
+    [
+        InlineKeyboardButton("Add as I typed it", callback_data="topic:typed"),
+        InlineKeyboardButton("✖ Cancel", callback_data="topic:cancel"),
+    ],
+])
+
+
+async def topic_draft_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle the buttons under a suggested topic."""
+    query = update.callback_query
+    await query.answer()
+    action = query.data.split(":")[1]
+    message_id, chat_id = query.message.message_id, query.message.chat_id
+    drafts = _topic_drafts(context)
+
+    draft = drafts.get(message_id)
+    if draft is None:
+        await query.edit_message_text(
+            "This suggestion has expired\\. Please add the topic again\\.", parse_mode="MarkdownV2"
+        )
+        return
+    if action == "change":
+        context.user_data["changing_topic"] = message_id
+        await context.bot.send_message(
+            chat_id, "What should be different? For example: only big deals, no statements."
+        )
+        return
+
+    repo = _get_repo(context)
+    user = await repo.get_or_create_user(query.from_user.id)
+    if action != "cancel" and not await _has_room_for_topic(user, chat_id, context):
+        return
+    drafts.pop(message_id, None)
+    if action == "cancel":
+        await query.edit_message_text("OK, not added\\.", parse_mode="MarkdownV2")
+        return
+    if action == "add" and draft.proposal:
+        topic = await repo.add_topic(user.id, draft.proposal.name, draft.proposal.scope)
+    else:
+        topic = await repo.add_topic(user.id, draft.request)
+    await query.edit_message_text(
+        f"✅ Topic added: *{_esc(topic.topic_text)}*"
+        + (f"\n{_esc(topic.scope)}" if topic.scope else ""),
         parse_mode="MarkdownV2",
         reply_markup=_post_action_keyboard(),
     )
@@ -324,7 +519,7 @@ async def add_topic_entry(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     topic_text = " ".join(context.args).strip() if context.args else ""
 
     if topic_text:
-        await _do_add_topic(
+        await _suggest_topic(
             topic_text,
             update.effective_user.id,
             update.effective_chat.id,
@@ -340,7 +535,7 @@ async def add_topic_receive(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     """Receives the topic text after prompting."""
     topic_text = update.message.text.strip()
     if topic_text:
-        await _do_add_topic(
+        await _suggest_topic(
             topic_text,
             update.effective_user.id,
             update.effective_chat.id,
@@ -551,7 +746,43 @@ async def feedback_callback(
     label = "👍 Relevant" if relevant else "👎 Not relevant"
     # Remove the feedback buttons; preserve the original message formatting
     await query.answer(label)
+    await repo.remove_message_markup(user.id, query.message.message_id)
     await query.edit_message_reply_markup(reply_markup=None)
+
+
+async def show_all_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """List all stories of a thread that an update or digest only counted.
+
+    The data is all:<message>:<thread>:<page>; message 0 is the one with the button.
+    """
+    query = update.callback_query
+    message_id, thread_id, page = (int(n) for n in query.data.split(":")[1:])
+    first = message_id == 0
+    message_id = message_id or query.message.message_id
+
+    repo = _get_repo(context)
+    user = await repo.get_or_create_user(query.from_user.id)
+    stories = group_stories(await repo.get_message_thread(user.id, message_id, thread_id))
+    titles = await repo.get_thread_titles({thread_id})
+    if not stories or thread_id not in titles:
+        await query.answer("This list is no longer available.", show_alert=True)
+        return
+    await query.answer()
+
+    last_page = (len(stories) - 1) // PAGE_STORIES
+    page = min(page, last_page)
+    buttons = [
+        InlineKeyboardButton(label, callback_data=f"all:{message_id}:{thread_id}:{target}")
+        for label, target in (("◀ Previous", page - 1), ("Next ▶", page + 1))
+        if 0 <= target <= last_page
+    ]
+    show = query.message.reply_text if first else query.edit_message_text
+    await show(
+        format_story_page(titles[thread_id], stories, page),
+        parse_mode="MarkdownV2",
+        disable_web_page_preview=True,
+        reply_markup=InlineKeyboardMarkup([buttons]) if buttons else None,
+    )
 
 
 async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -559,10 +790,19 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if not text:
         return
 
+    # The user pressed "Change" under a suggested topic
+    draft = _topic_drafts(context).pop(context.user_data.pop("changing_topic", None), None)
+    if draft:
+        await _suggest_topic(
+            draft.request, update.effective_user.id, update.effective_chat.id, context,
+            previous=draft.proposal, change=text,
+        )
+        return
+
     # If user was directed here by "Add Another" post-action button
     if context.user_data.get("awaiting_topic"):
         context.user_data.pop("awaiting_topic")
-        await _do_add_topic(text, update.effective_user.id, update.effective_chat.id, context)
+        await _suggest_topic(text, update.effective_user.id, update.effective_chat.id, context)
         return
 
     # Show confirmation dialog
@@ -591,8 +831,8 @@ async def confirm_add_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 "Session expired, please try again\\.", parse_mode="MarkdownV2"
             )
             return
-        await query.edit_message_text("⏳ Adding your topic…")
-        await _do_add_topic(topic_text, query.from_user.id, query.message.chat_id, context)
+        await query.edit_message_reply_markup(reply_markup=None)
+        await _suggest_topic(topic_text, query.from_user.id, query.message.chat_id, context)
     else:
         context.user_data.pop("pending_topic", None)
         await query.edit_message_text("OK, not added\\.", parse_mode="MarkdownV2")

@@ -20,6 +20,7 @@ class Topic:
     active: bool
     created_at: str
     paused: bool = False
+    scope: str = ""  # what news belongs to the topic; empty for topics added as typed
 
 
 @dataclass
@@ -50,6 +51,13 @@ class Thread:
     id: int
     title: str
     major_events: list[str] = field(default_factory=list)  # latest ones, oldest first
+
+
+@dataclass
+class SentMessage:
+    message_id: int
+    text: str
+    markup_json: str | None  # the inline keyboard, which an edit has to send again
 
 
 @dataclass
