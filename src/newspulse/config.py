@@ -9,7 +9,7 @@ class Settings(BaseSettings):
     database_path: Path = Path("data/newspulse.db")
     scrape_interval_minutes: int = 15
     log_level: str = "INFO"
-    max_topics_per_user: int = 10
+    max_topics_per_user: int = 20
     llm_model: str = "google/gemini-3.1-flash-lite"
     llm_model_stories: str = "google/gemini-3-flash-preview"
     max_channels_per_user: int = 10
