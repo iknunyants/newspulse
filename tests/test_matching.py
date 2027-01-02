@@ -3,9 +3,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from newspulse import digest
+from newspulse import digest, translation
 from newspulse.db.models import Article, Thread, Topic
-from newspulse.llm_client import LLMError
+from newspulse.llm_client import TRUST_THE_TEXT, LLMError
 from newspulse.matching import relevance, stories, threads, topics
 from newspulse.matching.relevance import RelevanceUnavailable
 
@@ -137,6 +137,23 @@ async def test_rank_stories_never_loses_one(answer, reply, expected):
     answer(reply)
     ranked = await digest.rank_stories(digest.group_stories(queue()))
     assert [s.articles[0].id for s in ranked] == expected
+
+
+async def test_prompts_that_retell_news_trust_the_text(answer, monkeypatch):
+    """Otherwise the LLM replaces new facts, such as who leads a country, with outdated ones."""
+    for languages in ([], ["ru"]):
+        fake = answer('{"event": "E", "summary": "S"}')
+        await stories.describe_article(article(), languages, original=not languages)
+        assert fake.await_args.args[0].endswith(TRUST_THE_TEXT), "it covers all keys"
+    fake = answer('{"overview": "x", "top": []}')
+    await digest.summarise_thread(
+        digest.DigestThread(1, "War", digest.group_stories(queue())), "Armenian"
+    )
+    assert TRUST_THE_TEXT in fake.await_args.args[0]
+    fake = answer('["T"]')
+    monkeypatch.setattr(translation, "complete", fake)
+    await translation._translate(["Թ"], "en")
+    assert TRUST_THE_TEXT in fake.await_args.args[0]
 
 
 async def test_known_stories_come_last(answer):

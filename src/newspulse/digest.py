@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from newspulse.config import settings
 from newspulse.db.models import Article, Topic
 from newspulse.formatting import DIGEST_TOP_STORIES, THREAD_HEADLINES
-from newspulse.llm_client import LLMError, complete, parse_json
+from newspulse.llm_client import TRUST_THE_TEXT, LLMError, complete, parse_json
 
 logger = logging.getLogger(__name__)
 
@@ -106,8 +106,9 @@ async def summarise_thread(thread: DigestThread, language: str) -> None:
         f"since the last update, oldest first:\n{numbered}\n\n"
         "Return ONLY a JSON object with these keys:\n"
         f'"overview": what changed, in {language}, in 2 to 5 short sentences with the most '
-        "important first. Use only facts from the stories. Say who claims something if it "
-        f"isn't confirmed, and say so if stories contradict each other. {known_rule}"
+        f"important first. Use only facts from the stories. {TRUST_THE_TEXT} "
+        "Say who claims something if it isn't confirmed, and say so if stories contradict each "
+        f"other. {known_rule}"
         "No introduction.\n"
         f'"top": a JSON array with the numbers of the {THREAD_HEADLINES} stories that matter '
         "most, the most important first. Don't pick two about the same thing."

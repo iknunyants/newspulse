@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 from newspulse.config import settings
 from newspulse.db.models import Article
-from newspulse.llm_client import complete, parse_json
+from newspulse.llm_client import TRUST_THE_TEXT, complete, parse_json
 from newspulse.matching.relevance import article_prompt
 from newspulse.translation import ENGLISH_NAMES
 
@@ -61,7 +61,7 @@ async def describe_article(
         ]
     prompt = (
         f"{article_prompt(article)}\n\n"
-        "Return ONLY a JSON object with these keys:\n" + "\n".join(keys)
+        "Return ONLY a JSON object with these keys:\n" + "\n".join(keys) + f"\n{TRUST_THE_TEXT}"
     )
     text = await complete(
         prompt, purpose="description", model=settings.llm_model, temperature=0, max_tokens=1024

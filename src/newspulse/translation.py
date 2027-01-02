@@ -7,7 +7,7 @@ from newspulse.config import settings
 from newspulse.db.models import Article
 from newspulse.db.repository import Repository
 from newspulse.formatting import extract_summary
-from newspulse.llm_client import LLMError, complete, parse_json
+from newspulse.llm_client import TRUST_THE_TEXT, LLMError, complete, parse_json
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +63,7 @@ async def _translate(texts: list[str], target: str) -> dict[str, str]:
         f"Translate these news texts into {language}:\n{numbered}\n\n"
         f"Write as a {language} news agency would: natural and correct, with the usual "
         f"{language} spelling of names. Keep every fact, number, emoji and attribution, and "
-        "add nothing.\n\n"
+        f"add nothing. {TRUST_THE_TEXT}\n\n"
         f"Return ONLY a JSON array of {len(texts)} strings, in the same order."
     )
     try:
