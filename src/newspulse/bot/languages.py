@@ -103,10 +103,11 @@ async def language_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             sources.append(code)
             await _follow_sources_in(repo, user, code)
         await repo.set_user_languages(user.id, sources)
-    await query.answer()
-    # What the screen shows is the user's choice from the first touch on
+    # What the screen shows is the user's choice from the first touch on. Saved before
+    # answering, so that a failed request to Telegram doesn't lose the choice
     await repo.set_user_spoken(user.id, spoken)
     user = await repo.get_user_by_id(user.id)
+    await query.answer()
 
     if action == "lang_done":
         await query.edit_message_text(_confirmation(user), parse_mode="MarkdownV2")

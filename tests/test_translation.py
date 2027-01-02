@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from telegram.error import NetworkError
 
 from newspulse import scheduler, translation
 from newspulse.bot import languages
@@ -136,6 +137,16 @@ async def test_language_screen(repo):
 
     query = await press(repo, "lang_done")
     assert "translated into: *Русский*" in query.edit_message_text.await_args.args[0]
+
+
+async def test_choice_is_saved_even_if_telegram_cannot_be_reached(repo):
+    user = await repo.get_or_create_user(1)
+    update, context = screen(repo)
+    update.callback_query.data = "lang_spoken:ru"
+    update.callback_query.answer.side_effect = NetworkError("down")
+    with pytest.raises(NetworkError):
+        await languages.language_callback(update, context)
+    assert "ru" in (await repo.get_user_by_id(user.id)).spoken
 
 
 async def test_source_language_change_keeps_the_guess_for_spoken(repo):
