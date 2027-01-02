@@ -105,6 +105,12 @@ async def test_another_model_answers_if_the_first_cannot(api, failure):
     queue += [failure, OK]
     assert await ask() == "hi"
     assert models(requests) == ["google/x", "google/spare"]
+    assert json.loads(requests[1].content) == {
+        "model": "google/spare",
+        "messages": [{"role": "user", "content": "q"}],
+        "temperature": 0.1,
+        "max_tokens": 5,
+    }, "the fallback works without thinking"
 
 
 @pytest.mark.parametrize("answer,prompt,stray", [

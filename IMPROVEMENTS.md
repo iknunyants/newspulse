@@ -105,6 +105,8 @@
 
 - [x] **B11. Full Text for BBC and Al Jazeera** — Their feeds have one sentence per article. The bot now reads the article page, so relevance checks and summaries have the facts.
 
+- [x] **B12. Better LLM Model** — Mistral 5 Flash instead of Gemini Flash: in a test on real articles it made no factual errors and grouped stories and threads better, at about the same cost. Gemini still handles long lists and steps in when Mistral fails.
+
 ## C. Observability & Reliability
 
 - [ ] **C1. Structured Logging with Metrics** — Add counters for articles scraped per source, keyword matches, LLM calls, notifications sent, and errors. Log as structured JSON for easy aggregation.

@@ -19,7 +19,9 @@ _TIMEOUT = 60.0
 _ATTEMPTS = 2  # per model
 _RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 _ACCOUNT_STATUSES = {401, 402}  # bad key or no credit: another model wouldn't help
-# Models may think before they answer, and that counts towards the limit of a call
+# Mistral can't answer without thinking, and that counts towards the limit of a call. Gemini
+# doesn't think unless it is told to, which makes it slower and costs three times as much.
+_THINKING = {"effort": "low"}
 _THINKING_TOKENS = 3000
 _ALPHABETS = {"ARMENIAN", "CYRILLIC", "LATIN"}
 
@@ -99,22 +101,27 @@ async def complete(
     The purpose is the name under which the cost is counted. Temporary failures are retried.
     If the model still fails, or its answer is empty or has letters that don't belong there,
     the fallback model is asked. Raises LLMError if there is no answer.
+
+    Use the fallback model directly for prompts with long lists: the others think about every
+    item until they reach the limit, and answer nothing.
     """
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": temperature,
-        "reasoning": {"effort": "low"},
     }
     if max_tokens is not None:
-        payload["max_tokens"] = max_tokens + _THINKING_TOKENS
-
+        payload["max_tokens"] = max_tokens
     fallback = settings.llm_model_fallback
+    thinking = payload | {"reasoning": _THINKING}
+    if max_tokens is not None:
+        thinking["max_tokens"] = max_tokens + _THINKING_TOKENS
+
     async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
         if model == fallback:
             return await _ask(client, payload, purpose)
         try:
-            answer = await _ask(client, payload, purpose)
+            answer = await _ask(client, thinking, purpose)
             problem = "empty answer" if not answer.strip() else _stray_word(answer, prompt)
             if not problem:
                 return answer

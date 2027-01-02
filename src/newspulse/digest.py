@@ -168,7 +168,7 @@ async def rank_stories(stories: list[DigestEntry]) -> list[DigestEntry]:
             await complete(
                 prompt,
                 purpose="digest ranking",
-                model=settings.llm_model_stories,
+                model=settings.llm_model_fallback,  # a long list
                 temperature=0,
                 max_tokens=1024 + 8 * len(stories),
             )

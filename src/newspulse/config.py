@@ -13,7 +13,8 @@ class Settings(BaseSettings):
     max_topics_per_user: int = 20
     llm_model: str = "mistralai/mistral-5-flash"
     llm_model_stories: str = "mistralai/mistral-5-flash"
-    llm_model_fallback: str = "google/gemini-3-flash-preview"  # when the others fail
+    # For long lists, and when one of the others fails
+    llm_model_fallback: str = "google/gemini-3-flash-preview"
     max_channels_per_user: int = 10
     telegram_dedup_window_minutes: int = 360
     admin_telegram_id: int | None = None  # receives failure alerts

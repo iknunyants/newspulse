@@ -108,8 +108,8 @@ async def preview_topic(topic: Topic, articles: list[Article]) -> TopicPreview:
         f"match. If more than {MAX_CANDIDATES} match, return only the first {MAX_CANDIDATES}."
     )
     text = await complete(
-        prompt, purpose="new topic", model=settings.llm_model_stories, temperature=0,
-        max_tokens=1000,
+        prompt, purpose="topic preview", model=settings.llm_model_fallback,  # a long list
+        temperature=0, max_tokens=1000,
     )
     try:
         found = [
