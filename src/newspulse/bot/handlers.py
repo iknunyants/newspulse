@@ -15,6 +15,7 @@ from telegram import (
 )
 from telegram.ext import ContextTypes, ConversationHandler
 
+from newspulse.bot.languages import languages_command
 from newspulse.config import settings
 from newspulse.db.models import Article, Topic, User
 from newspulse.db.repository import Repository
@@ -36,6 +37,7 @@ from newspulse.scrapers import (
     get_all_source_names_with_channels,
 )
 from newspulse.scrapers.telegram import fetch_channel_title, parse_channel_username
+from newspulse.translation import translate_articles, translate_titles
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +74,7 @@ WELCOME = (
     "/resume\\_topic — Resume a paused topic\n"
     "/stats — Your topic match statistics\n"
     "/digest — Toggle daily digest mode\n"
-    "/languages — Choose news languages\n"
+    "/languages — Languages you speak and languages of your sources\n"
     "/sources — Choose which news sources to follow\n"
     "/add\\_channel — Monitor a Telegram channel\n"
     "/list\\_channels — Show monitored channels\n"
@@ -96,19 +98,6 @@ def _post_action_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-def _language_keyboard(selected: list[str]) -> InlineKeyboardMarkup:
-    """Build the language toggle inline keyboard."""
-    buttons = [
-        InlineKeyboardButton(
-            f"{'✅' if code in selected else '⬜'} {name}",
-            callback_data=f"lang_toggle:{code}",
-        )
-        for code, name in SUPPORTED_LANGUAGES.items()
-    ]
-    done_row = [InlineKeyboardButton("Done ✓", callback_data="lang_done")]
-    return InlineKeyboardMarkup([buttons, done_row])
-
-
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     repo = _get_repo(context)
     user = await repo.get_or_create_user(update.effective_user.id)
@@ -124,65 +113,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     await update.message.reply_text(WELCOME, parse_mode="MarkdownV2", reply_markup=MAIN_KEYBOARD)
 
-    current = json.loads(user.languages_json)
-    await update.message.reply_text(
-        "🌐 *Choose your news languages:*\nYou'll only receive articles in selected languages\\.",
-        parse_mode="MarkdownV2",
-        reply_markup=_language_keyboard(current),
-    )
-
-
-async def languages_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show the language selection keyboard."""
-    repo = _get_repo(context)
-    user = await repo.get_or_create_user(update.effective_user.id)
-    current = json.loads(user.languages_json)
-    await update.message.reply_text(
-        "🌐 *Choose your news languages:*\nYou'll only receive articles in selected languages\\.",
-        parse_mode="MarkdownV2",
-        reply_markup=_language_keyboard(current),
-    )
-
-
-async def lang_toggle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Toggle a language on/off."""
-    query = update.callback_query
-
-    code = query.data.split(":", 1)[1]
-    if code not in SUPPORTED_LANGUAGES:
-        await query.answer()
-        return
-
-    repo = _get_repo(context)
-    user = await repo.get_or_create_user(query.from_user.id)
-    current: list[str] = json.loads(user.languages_json)
-
-    if code in current:
-        if len(current) == 1:
-            await query.answer("You must keep at least one language selected.", show_alert=True)
-            return
-        current.remove(code)
-    else:
-        current.append(code)
-
-    await repo.set_user_languages(user.id, current)
-    await query.answer()
-    await query.edit_message_reply_markup(reply_markup=_language_keyboard(current))
-
-
-async def lang_done_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Confirm language selection."""
-    query = update.callback_query
-    await query.answer()
-
-    repo = _get_repo(context)
-    user = await repo.get_or_create_user(query.from_user.id)
-    current: list[str] = json.loads(user.languages_json)
-    names = ", ".join(SUPPORTED_LANGUAGES[c] for c in current if c in SUPPORTED_LANGUAGES)
-    await query.edit_message_text(
-        f"✅ Languages set: *{_esc(names)}*",
-        parse_mode="MarkdownV2",
-    )
+    await languages_command(update, context)
 
 
 def _source_keyboard(
@@ -409,6 +340,7 @@ async def _prepare_suggestion(
     try:
         async with asyncio.timeout(SUGGESTION_TIMEOUT):
             preview = await preview_topic(topic, await _news_for_preview(repo, user))
+        preview.articles = await translate_articles(repo, preview.articles[:5], user.spoken)
         text += f"\n\n{_preview_text(preview)}"
     except (LLMError, TimeoutError) as e:
         logger.error("No preview for topic %r: %s", proposal.name, e)
@@ -455,7 +387,7 @@ def _preview_text(preview: TopicPreview) -> str:
     lines = [f"🔎 *Last {PREVIEW_DAYS} days:* {number} stor{'y' if number == '1' else 'ies'}"]
     lines += [
         f"• {_esc(a.title[:150])} — [{_esc(source_name(a.source))}]({escape_url(a.url)})"
-        for a in preview.articles[:5]
+        for a in preview.articles
     ]
     return "\n".join(lines)
 
@@ -777,6 +709,11 @@ async def show_all_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         if 0 <= target <= last_page
     ]
     show = query.message.reply_text if first else query.edit_message_text
+    shown = stories[page * PAGE_STORIES : (page + 1) * PAGE_STORIES]
+    articles = await translate_articles(repo, [s.articles[0] for s in shown], user.spoken)
+    for story, article in zip(shown, articles):
+        story.articles[0] = article
+    titles = await translate_titles(repo, titles, user.spoken)
     await show(
         format_story_page(titles[thread_id], stories, page),
         parse_mode="MarkdownV2",

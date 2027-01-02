@@ -13,11 +13,13 @@ from apscheduler.triggers.interval import IntervalTrigger
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, ReplyParameters
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
+from newspulse.bot.languages import ANNOUNCEMENT, SCREEN_TEXT, language_keyboard
 from newspulse.config import settings
-from newspulse.db.models import Article, SentMessage, Topic
+from newspulse.db.models import Article, SentMessage, Topic, User
 from newspulse.db.repository import Repository
 from newspulse.digest import (
     DigestEntry,
+    DigestStory,
     DigestThread,
     group_stories,
     group_threads,
@@ -28,6 +30,7 @@ from newspulse.formatting import (
     DIGEST_TOP_STORIES,
     MAX_MESSAGE_LENGTH,
     READ_ARTICLE,
+    THREAD_HEADLINES,
     add_source,
     escape_md,
     format_digest_chunks,
@@ -49,6 +52,7 @@ from newspulse.matching.threads import RENAME_AT, improve_title, place_story
 from newspulse.scrapers import follows_source, get_all_source_names_with_channels
 from newspulse.scrapers.base import create_client
 from newspulse.scrapers.web import get_all_scrapers
+from newspulse.translation import ENGLISH_NAMES, translate_articles, translate_titles
 
 logger = logging.getLogger(__name__)
 
@@ -185,7 +189,9 @@ async def _send_notification(
     articles: list[Article],
 ) -> SendResult:
     """Send a notification about one story. The first article is shown, others are linked."""
-    article = articles[0]
+    spoken = (await repo.get_user_by_id(user_id)).spoken
+    [article] = await translate_articles(repo, articles[:1], spoken, summaries=True)
+    others = await translate_articles(repo, articles[1:], spoken)
     text = format_notification(
         title=article.title,
         content=article.summary or article.content,
@@ -193,8 +199,9 @@ async def _send_notification(
         url=article.url,
         topic_texts=[t.topic_text for t in topics],
         forwarded_from=article.forwarded_from,
+        translated_from=article.translated_from,
     )
-    for i, other in enumerate(articles[1:], 1):
+    for i, other in enumerate(others, 1):
         text = add_source(text, other, articles[:i])
     feedback_kb = InlineKeyboardMarkup([[
         InlineKeyboardButton("👍", callback_data=f"fb:1:{article.id}"),
@@ -218,7 +225,9 @@ async def _add_source(
 ) -> SendResult:
     """Add an article to the message in which the user got its story."""
     earlier = [a for a, _ in await repo.get_story_articles(user_id, article.story_id)]
-    text = add_source(message.text, article, earlier)
+    spoken = (await repo.get_user_by_id(user_id)).spoken
+    [translated] = await translate_articles(repo, [article], spoken)
+    text = add_source(message.text, translated, earlier)
     # If the message only counts the story, its "Show all" list has the article
     if text == message.text or visible_length(text) > MAX_MESSAGE_LENGTH:
         return SendResult.SENT
@@ -525,8 +534,39 @@ async def _match_and_deliver(repo: Repository, bot: Bot, health: HealthMonitor) 
         logger.warning("%d articles held back; will retry next cycle.", held)
 
 
-def _overview_language(languages_json: str) -> str:
-    return "English" if "en" in json.loads(languages_json) else "Armenian"
+def _overview_language(user: User) -> str:
+    if user.spoken:
+        return ENGLISH_NAMES[user.spoken[0]]
+    return "English" if "en" in json.loads(user.languages_json) else "Armenian"
+
+
+async def _translate_entries(
+    repo: Repository, user: User, entries: list[DigestEntry], with_summary: int = 0
+) -> None:
+    """Translate what the entries will show: the first with_summary ones with a summary."""
+    titles_only: list[DigestStory] = []
+    summaries: list[DigestStory] = []
+    for i, entry in enumerate(entries):
+        if isinstance(entry, DigestThread):
+            titles_only += entry.stories[:THREAD_HEADLINES]
+        else:
+            (summaries if i < with_summary else titles_only).append(entry)
+    for stories, full in ((titles_only, False), (summaries, True)):
+        shown = await translate_articles(
+            repo, [s.articles[0] for s in stories], user.spoken, summaries=full
+        )
+        for story, article in zip(stories, shown):
+            story.articles[0] = article
+
+
+async def _ask_languages(repo: Repository, bot: Bot) -> None:
+    """Show each existing user once that news can be translated now."""
+    for user in await repo.get_users_to_ask_languages():
+        result = await _send(
+            bot, user.telegram_id, ANNOUNCEMENT + SCREEN_TEXT, reply_markup=language_keyboard(user)
+        )
+        if result is not SendResult.FAILED:
+            await repo.mark_languages_asked(user.id)
 
 
 async def _send_thread_updates(repo: Repository, bot: Bot) -> None:
@@ -543,9 +583,12 @@ async def _send_thread_updates(repo: Repository, bot: Bot) -> None:
                 repo, bot, user_id, user.telegram_id, items[0][1], stories[0].articles
             )
         else:
-            titles = await repo.get_thread_titles({thread_id})
+            titles = await translate_titles(
+                repo, await repo.get_thread_titles({thread_id}), user.spoken
+            )
             thread = DigestThread(thread_id, titles[thread_id], stories)
-            await summarise_thread(thread, _overview_language(user.languages_json))
+            await summarise_thread(thread, _overview_language(user))
+            await _translate_entries(repo, user, [thread])
             result = await _send_stories(
                 repo, bot, user_id, user.telegram_id, format_thread_update(thread),
                 stories=_story_ids([thread]),
@@ -653,6 +696,7 @@ async def _run_scrape_cycle(repo: Repository, bot: Bot, health: HealthMonitor) -
     # 3. Match and deliver, including articles held back by earlier failures
     await _match_and_deliver(repo, bot, health)
     await _send_thread_updates(repo, bot)
+    await _ask_languages(repo, bot)
 
     # 4. Clean up old articles (older than 30 days)
     deleted = await repo.delete_old_articles(days=30)
@@ -682,10 +726,12 @@ async def send_digests(
         titles = await repo.get_thread_titles(
             {a.thread_id for a, _ in items if a.thread_id is not None}
         )
+        titles = await translate_titles(repo, titles, user.spoken)
         stories = await rank_stories(group_threads(group_stories(items), titles))
         for entry in stories[:DIGEST_TOP_STORIES]:
             if isinstance(entry, DigestThread):
-                await summarise_thread(entry, _overview_language(user.languages_json))
+                await summarise_thread(entry, _overview_language(user))
+        await _translate_entries(repo, user, stories, with_summary=DIGEST_TOP_STORIES)
         sent = 0
         for text, count in format_digest_chunks(stories):
             entries = stories[sent : sent + count]

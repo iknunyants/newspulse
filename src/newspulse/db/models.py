@@ -1,3 +1,4 @@
+import json
 from dataclasses import dataclass, field
 
 
@@ -6,10 +7,16 @@ class User:
     id: int
     telegram_id: int
     created_at: str
-    languages_json: str = '["en","hy"]'
+    languages_json: str = '["en","hy"]'  # languages of the sources the user follows
     sources_json: str | None = None
     digest_mode: bool = False
     digest_hour: int = 9  # UTC hour (0-23) for digest delivery
+    spoken_json: str | None = None  # None = not chosen yet, so nothing is translated
+
+    @property
+    def spoken(self) -> list[str]:
+        """Languages the user speaks; other news is translated into the first one."""
+        return json.loads(self.spoken_json) if self.spoken_json else []
 
 
 @dataclass
@@ -42,6 +49,7 @@ class Article:
     event: str | None = None  # what happened, as one English sentence
     thread_id: int | None = None  # the ongoing event the story belongs to
     major: bool = False  # the story changed the course of its thread
+    translated_from: str | None = None  # set on translated copies, never stored
 
 
 @dataclass

@@ -63,6 +63,7 @@ def format_notification(
     url: str,
     topic_texts: list[str],
     forwarded_from: str | None = None,
+    translated_from: str | None = None,
 ) -> str:
     """Build a MarkdownV2 Telegram notification message."""
     parts: list[str] = []
@@ -75,6 +76,9 @@ def format_notification(
     summary = extract_summary(content)
     if summary:
         parts.append(escape_md(summary))
+
+    if translated_from:
+        parts.append(f"🌐 _Translated from {escape_md(translated_from)}_")
 
     if topic_texts:
         label = "Topics" if len(topic_texts) > 1 else "Topic"

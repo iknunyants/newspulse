@@ -17,6 +17,7 @@
 | A9 | Event Threads | ✅ Done |
 | A10 | Guided Topic Creation | ✅ Done |
 | A11 | No Lost Sources | ✅ Done |
+| A12 | Translation | ✅ Done |
 
 ### B. Backend / Pipeline
 
@@ -46,7 +47,7 @@
 | D1 | Unit Tests for Core Logic | ✅ Done |
 | D2 | Scheduler Pipeline Test | ✅ Done |
 
-**18 done, 5 pending, 1 dropped.**
+**19 done, 5 pending, 1 dropped.**
 
 ---
 
@@ -73,6 +74,8 @@
 - [x] **A10. Guided Topic Creation** — The bot turns the user's words into a name and description, warns about overlapping topics and previews matching news of the last 2 days. Users can add it, ask for changes or keep their own words.
 
 - [x] **A11. No Lost Sources** — Later sources of a story are added to the message the user already has, without a notification. A button under thread updates and digests lists all stories with all sources.
+
+- [x] **A12. Translation** — Users choose the languages they speak and, separately, the languages of their sources. Headlines and summaries in other languages are translated, with a link to the original.
 
 ## B. Backend / Pipeline
 

@@ -207,6 +207,15 @@ async def init_db(conn: aiosqlite.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_message_stories_story "
         "ON message_stories(user_id, story_id)"
     )
+    await conn.execute(
+        "CREATE TABLE IF NOT EXISTS translations ("
+        "  text TEXT NOT NULL,"
+        "  language TEXT NOT NULL,"
+        "  translation TEXT NOT NULL,"
+        "  created_at TEXT NOT NULL DEFAULT (datetime('now')),"
+        "  PRIMARY KEY (text, language)"
+        ")"
+    )
     for col_sql in [
         "ALTER TABLE articles ADD COLUMN forwarded_from TEXT",
         "ALTER TABLE articles ADD COLUMN media_url TEXT",
@@ -222,6 +231,9 @@ async def init_db(conn: aiosqlite.Connection) -> None:
         # 1 = deactivated because the user blocked the bot (not removed by the user)
         "ALTER TABLE topics ADD COLUMN auto_deactivated INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE topics ADD COLUMN scope TEXT NOT NULL DEFAULT ''",
+        # Languages the user speaks; NULL until they choose
+        "ALTER TABLE users ADD COLUMN spoken_json TEXT",
+        "ALTER TABLE users ADD COLUMN languages_asked INTEGER NOT NULL DEFAULT 0",
     ]:
         try:
             await conn.execute(col_sql)

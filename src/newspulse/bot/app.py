@@ -31,9 +31,6 @@ from newspulse.bot.handlers import (
     feedback_callback,
     free_text_handler,
     help_command,
-    lang_done_callback,
-    lang_toggle_callback,
-    languages_command,
     list_channels,
     list_topics,
     pause_topic_callback,
@@ -51,6 +48,7 @@ from newspulse.bot.handlers import (
     stats_command,
     topic_draft_callback,
 )
+from newspulse.bot.languages import language_callback, languages_command
 from newspulse.config import Settings
 from newspulse.db.repository import Repository
 
@@ -149,8 +147,7 @@ def create_app(settings: Settings, repo: Repository) -> Application:
     app.add_handler(CallbackQueryHandler(topic_draft_callback, pattern=r"^topic:"))
     app.add_handler(CallbackQueryHandler(confirm_add_callback, pattern=r"^confirm_add:"))
     app.add_handler(CallbackQueryHandler(action_callback, pattern=r"^action:"))
-    app.add_handler(CallbackQueryHandler(lang_toggle_callback, pattern=r"^lang_toggle:"))
-    app.add_handler(CallbackQueryHandler(lang_done_callback, pattern=r"^lang_done$"))
+    app.add_handler(CallbackQueryHandler(language_callback, pattern=r"^lang_"))
     app.add_handler(CallbackQueryHandler(src_toggle_callback, pattern=r"^src_toggle:"))
     app.add_handler(CallbackQueryHandler(src_done_callback, pattern=r"^src_done$"))
     app.add_handler(CallbackQueryHandler(

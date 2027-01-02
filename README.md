@@ -76,6 +76,8 @@ sudo docker compose logs -f
 6. Articles are sent to the user's Telegram chat as replies within their thread. Once a thread gets busy (3 stories in 3 hours), further stories are collected into one update an hour, with an overview and the main headlines; a button lists all stories and sources. Turning points are still sent at once
 7. In digest mode, articles are collected for a daily digest instead. It shows each busy thread as one entry, the 10 most important entries with a summary and the rest as headlines
 
+Users choose the languages they speak and the languages of their sources with `/languages`. News in any other language arrives with a translated headline and summary and a link to the original.
+
 ## News sources
 
 ### RSS feeds

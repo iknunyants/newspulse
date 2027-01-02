@@ -1,4 +1,5 @@
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -9,6 +10,9 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers",
         "live: marks tests that hit live external URLs (deselect with -m 'not live')",
+    )
+    config.addinivalue_line(
+        "markers", "asks_languages: the bot may ask users for their languages in this test"
     )
 
 
@@ -29,6 +33,14 @@ def no_admin(monkeypatch):
     """Settings load the developer's .env; tests must not depend on its admin ID."""
     from newspulse.config import settings
     monkeypatch.setattr(settings, "admin_telegram_id", None)
+
+
+@pytest.fixture(autouse=True)
+def languages_already_asked(request, monkeypatch):
+    """Most tests are about news, not about the one-time question for existing users."""
+    if "asks_languages" not in request.keywords:
+        from newspulse import scheduler
+        monkeypatch.setattr(scheduler, "_ask_languages", AsyncMock())
 
 
 @pytest.fixture

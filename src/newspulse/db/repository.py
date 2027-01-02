@@ -53,7 +53,7 @@ class Repository:
 
     _USER_COLS = (
         "id, telegram_id, created_at, languages_json, sources_json,"
-        " digest_mode, digest_hour"
+        " digest_mode, digest_hour, spoken_json"
     )
 
     def _row_to_user(self, row: aiosqlite.Row) -> User:
@@ -65,6 +65,7 @@ class Repository:
             sources_json=row["sources_json"],
             digest_mode=bool(row["digest_mode"]),
             digest_hour=row["digest_hour"],
+            spoken_json=row["spoken_json"],
         )
 
     async def get_or_create_user(self, telegram_id: int) -> User:
@@ -101,6 +102,27 @@ class Repository:
         if not row:
             return ["en", "hy"]
         return json.loads(row["languages_json"])
+
+    async def set_user_spoken(self, user_id: int, languages: list[str]) -> None:
+        """Set the languages the user speaks, the one to translate into first."""
+        await self._conn.execute(
+            "UPDATE users SET spoken_json = ? WHERE id = ?", (json.dumps(languages), user_id)
+        )
+        await self._commit()
+
+    async def get_users_to_ask_languages(self) -> list[User]:
+        """Users with topics who were never shown the language screen with translation."""
+        async with self._conn.execute(
+            f"SELECT {self._USER_COLS} FROM users WHERE languages_asked = 0 "
+            "AND spoken_json IS NULL AND id IN (SELECT user_id FROM topics WHERE active = 1)"
+        ) as cur:
+            return [self._row_to_user(r) for r in await cur.fetchall()]
+
+    async def mark_languages_asked(self, user_id: int) -> None:
+        await self._conn.execute(
+            "UPDATE users SET languages_asked = 1 WHERE id = ?", (user_id,)
+        )
+        await self._commit()
 
     async def set_user_sources(self, user_id: int, sources: list[str] | None) -> None:
         value = None if sources is None else json.dumps(sources, ensure_ascii=False)
@@ -555,6 +577,28 @@ class Repository:
         await self._conn.execute("DELETE FROM thread_queue WHERE user_id = ?", (user_id,))
         await self._commit()
 
+    # --- Translations ---
+
+    async def get_translations(self, texts: list[str], language: str) -> dict[str, str]:
+        found: dict[str, str] = {}
+        for i in range(0, len(texts), 500):
+            chunk = texts[i : i + 500]
+            marks = ",".join("?" * len(chunk))
+            async with self._conn.execute(
+                "SELECT text, translation FROM translations "
+                f"WHERE language = ? AND text IN ({marks})",
+                [language, *chunk],
+            ) as cur:
+                found |= {r["text"]: r["translation"] for r in await cur.fetchall()}
+        return found
+
+    async def save_translations(self, translations: dict[str, str], language: str) -> None:
+        await self._conn.executemany(
+            "INSERT OR REPLACE INTO translations (text, language, translation) VALUES (?, ?, ?)",
+            [(text, language, translation) for text, translation in translations.items()],
+        )
+        await self._commit()
+
     # --- Sent messages ---
 
     async def save_message(
@@ -964,6 +1008,10 @@ class Repository:
             (f"-{days}",),
         )
         # Threads go with their last article
+        await self._conn.execute(
+            "DELETE FROM translations WHERE created_at < datetime('now', ? || ' days')",
+            (f"-{days}",),
+        )
         old_messages = "sent_at < datetime('now', ? || ' days')"
         await self._conn.execute(
             "DELETE FROM message_stories WHERE (user_id, message_id) IN "

@@ -8,7 +8,7 @@ import httpx
 import pytest
 from telegram.error import BadRequest, Forbidden, RetryAfter, TimedOut
 
-from newspulse import scheduler
+from newspulse import scheduler, translation
 from newspulse.db.repository import Repository
 from newspulse.llm_client import LLMError
 from newspulse.matching import relevance
@@ -543,3 +543,26 @@ async def test_source_of_a_story_without_known_message_is_sent(repo, bot, llm, m
     await repo._conn.execute("DELETE FROM message_stories")  # as before messages were stored
     await run(repo, bot, monkeypatch, scraped("https://e.com/2"))
     assert bot.send_message.await_count == 2
+
+
+@pytest.mark.parametrize("digest", [True, False])
+async def test_updates_and_digests_are_translated(repo, bot, one_thread, monkeypatch, digest):
+    async def translate(repo, texts, spoken):
+        return {t: f"[{spoken[0]}] {t}" for t in texts if t}
+
+    monkeypatch.setattr(translation, "translate_texts", translate)
+    monkeypatch.setattr(translation, "text_language", lambda _: "en")
+    user, _ = await add_user(repo)
+    await repo.set_user_spoken(user.id, ["hy"])
+    await repo.set_digest_mode(user.id, digest, 0)
+    await run(repo, bot, monkeypatch, *stories(*range(9)))
+    await make_due(repo)
+    await run(repo, bot, monkeypatch)
+    if digest:
+        due = [await repo.get_user_by_id(user.id)]
+        monkeypatch.setattr(repo, "get_users_for_digest", AsyncMock(return_value=due))
+        await scheduler.send_digests(repo, bot)
+    message = sent(bot)[-1]
+    assert r"\[hy\] The War" in message["text"]
+    assert message["text"].count(r"• \[hy\] Story") == 5
+    assert scheduler.summarise_thread.await_args.args[1] == "Armenian"
