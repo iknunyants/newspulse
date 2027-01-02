@@ -8,7 +8,7 @@ A Telegram bot that monitors news sources and sends you articles matching your t
 
 - **Topic-based monitoring** — describe what you're interested in (e.g., "AI developments in Armenia") and get relevant articles delivered to your Telegram
 - **Smart matching** — an LLM checks every article against your topics, whatever its language
-- **One message per story** — the same news from several sources is sent once
+- **One notification per story** — further sources of the same news arrive without a sound, as replies to the first message
 - **Daily digest** — optional: one ranked summary a day instead of single messages
 - **Multiple sources** — RSS feeds, web scraping and public Telegram channels
 - **Multi-user** — anyone can use the bot with their own set of topics
@@ -71,9 +71,9 @@ sudo docker compose logs -f
 1. Users add topics via `/add_topic`. The bot suggests a clear name and description, points out overlaps with their other topics and shows what the topic would have brought in the last 2 days
 2. Every 5 minutes, the bot scrapes all configured news sources
 3. The LLM checks each new article against the topics of all users in one call
-4. Relevant articles are summarised and compared with the stories of the last 36 hours, so the same news isn't sent twice: another source is added to the message the user already has, without a notification
+4. Relevant articles are summarised and compared with the stories of the last 36 hours, so that another source of the same news is recognised: it arrives as a silent reply to the first message
 5. Each new story is placed in a thread: one per ongoing event, such as a war or an election
-6. Articles are sent to the user's Telegram chat as replies within their thread. Once a thread gets busy (3 stories in 3 hours), further stories are collected into one update an hour, with an overview and the main headlines; a button lists all stories and sources. Turning points are still sent at once
+6. Articles are sent to the user's Telegram chat as replies within their thread. Once a thread gets busy (3 stories in 3 hours), further stories and sources are collected into one update an hour, with an overview and the main headlines; a button lists all stories and sources. Turning points are still sent at once
 7. In digest mode, articles are collected for a daily digest instead. It shows each busy thread as one entry, the 10 most important entries with a summary and the rest as headlines
 
 Users choose the languages they speak and the languages of their sources with `/languages`. News in any other language arrives with a translated headline and summary and a link to the original.

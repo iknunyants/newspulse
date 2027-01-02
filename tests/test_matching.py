@@ -124,6 +124,29 @@ async def test_rank_stories_never_loses_one(answer, reply, expected):
     assert [s.articles[0].id for s in ranked] == expected
 
 
+async def test_known_stories_come_last(answer):
+    stories = digest.group_stories(queue())
+    known = stories[0].articles[0].story_id or stories[0].articles[0].id
+    numbers = list(range(1, len(stories) + 1))
+
+    answer(str(numbers))
+    ranked = await digest.rank_stories(digest.group_stories(queue(), {known}))
+    assert [s.told for s in ranked] == [False] * (len(stories) - 1) + [True]
+
+    overview = f'{{"overview": "x", "top": {numbers}}}'
+    fake = answer(overview)
+    thread = digest.DigestThread(1, "War", digest.group_stories(queue(), {known}))
+    await digest.summarise_thread(thread, "Armenian")
+    assert [s.told for s in thread.stories] == [False] * (len(stories) - 1) + [True]
+    assert fake.await_args.args[0].count("[known]") == 2, "the story and the rule about it"
+
+    fake = answer(overview)
+    everything = {s.articles[0].story_id or s.articles[0].id for s in stories}
+    thread = digest.DigestThread(1, "War", digest.group_stories(queue(), everything))
+    await digest.summarise_thread(thread, "Armenian")
+    assert "[known]" not in fake.await_args.args[0], "there is nothing else to tell"
+
+
 THREADS = [Thread(7, "War", ["It starts"]), Thread(8, "Election")]
 
 

@@ -73,7 +73,7 @@
 
 - [x] **A10. Guided Topic Creation** — The bot turns the user's words into a name and description, warns about overlapping topics and previews matching news of the last 2 days. Users can add it, ask for changes or keep their own words.
 
-- [x] **A11. No Lost Sources** — Later sources of a story are added to the message the user already has, without a notification. A button under thread updates and digests lists all stories with all sources.
+- [x] **A11. No Lost Sources** — Each later source of a story is a separate post: a silent reply to the first message, or part of the next update if the event is busy. A button under thread updates and digests lists all stories with all sources.
 
 - [x] **A12. Translation** — Users choose the languages they speak and, separately, the languages of their sources. Headlines and summaries in other languages are translated, with a link to the original.
 

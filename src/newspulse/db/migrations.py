@@ -179,13 +179,11 @@ async def init_db(conn: aiosqlite.Connection) -> None:
         "  PRIMARY KEY (user_id, thread_id)"
         ")"
     )
-    # Messages users got, so that later sources of their stories can be added to them
+    # Messages users got, so that later articles can reply to them and lists can be opened
     await conn.execute(
         "CREATE TABLE IF NOT EXISTS sent_messages ("
         "  user_id INTEGER NOT NULL REFERENCES users(id),"
         "  message_id INTEGER NOT NULL,"
-        "  text TEXT NOT NULL,"
-        "  markup_json TEXT,"
         "  sent_at TEXT NOT NULL DEFAULT (datetime('now')),"
         "  PRIMARY KEY (user_id, message_id)"
         ")"
@@ -234,6 +232,9 @@ async def init_db(conn: aiosqlite.Connection) -> None:
         # Languages the user speaks; NULL until they choose
         "ALTER TABLE users ADD COLUMN spoken_json TEXT",
         "ALTER TABLE users ADD COLUMN languages_asked INTEGER NOT NULL DEFAULT 0",
+        # Were needed while later sources were added to messages by editing them
+        "ALTER TABLE sent_messages DROP COLUMN text",
+        "ALTER TABLE sent_messages DROP COLUMN markup_json",
     ]:
         try:
             await conn.execute(col_sql)

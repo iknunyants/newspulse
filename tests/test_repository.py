@@ -464,10 +464,34 @@ async def test_stories_are_tracked_per_user(repo: Repository):
     await repo.set_article_story(second.id, first.id, "Something happened, again.")
     assert await repo.get_recent_stories() == [(first.id, "Something happened.")]
 
+    assert await repo.get_told_stories(user.id, {first.id, None}) == set()
     await repo.mark_article_sent(second.id, topic.id)
-    assert await repo.is_story_queued(first.id, user.id, digest=True) is False
+    other = await repo.get_or_create_user(998)
+    assert await repo.get_told_stories(user.id, {first.id}) == {first.id}
+    assert await repo.get_told_stories(other.id, {first.id}) == set()
+    assert await repo.is_story_queued(first.id, user.id) is False
+
+    await repo.queue_thread_article(user.id, second.id)
+    assert await repo.is_story_queued(first.id, user.id) is True
+    assert await repo.get_told_stories(user.id, {first.id}) == set(), "still waiting"
+    await repo.clear_thread_queue(user.id)
     await repo.queue_digest_article(user.id, second.id, topic.id)
-    assert await repo.is_story_queued(first.id, user.id, digest=True) is True
+    assert await repo.get_told_stories(user.id, {first.id}) == set(), "still waiting"
+
+
+async def test_database_from_before_separate_posts(tmp_path):
+    repo = await Repository.create(tmp_path / "old.db")
+    user = await repo.get_or_create_user(1)
+    await repo._conn.execute("ALTER TABLE sent_messages ADD COLUMN text TEXT NOT NULL DEFAULT ''")
+    await repo._conn.execute("ALTER TABLE sent_messages ADD COLUMN markup_json TEXT")
+    await repo.save_message(user.id, 5, [(7, None)])
+    await repo.close()
+    repo = await Repository.create(tmp_path / "old.db")
+    await repo.save_message(user.id, 6, [(7, None)])
+    assert await repo.get_story_message(user.id, 7) == 5
+    columns = await repo._conn.execute_fetchall("PRAGMA table_info(sent_messages)")
+    assert [c["name"] for c in columns] == ["user_id", "message_id", "sent_at"]
+    await repo.close()
 
 
 async def test_removed_topic_stays_removed_on_start(repo: Repository):

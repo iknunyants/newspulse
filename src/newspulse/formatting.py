@@ -17,10 +17,10 @@ THREAD_LINKS = 3
 # Stories per page of the full list behind "Show all"
 PAGE_STORIES = 10
 
-MAX_MESSAGE_LENGTH = 4096
 
-READ_ARTICLE = "[Read article]("
 ALSO_REPORTED = "➕ *Also reported by*"
+# With more sources than this, a notification links them without their headlines
+MAX_SOURCE_HEADLINES = 8
 
 _MD_SPECIAL = r"\_*[]()~`>#+-=|{}.!"
 
@@ -90,7 +90,7 @@ def format_notification(
     else:
         parts.append(f"📰 _{escape_md(source)}_")
 
-    parts.append(f"{READ_ARTICLE}{escape_url(url)})")
+    parts.append(f"[Read article]({escape_url(url)})")
 
     return "\n\n".join(parts)
 
@@ -113,28 +113,17 @@ def _source_links(story: DigestStory, limit: int | None = None) -> str:
     return " · ".join(links[:limit])
 
 
-def add_source(text: str, article: Article, earlier: list[Article]) -> str:
-    """Add another source of a story to a message that was already sent.
-
-    earlier are the story's articles the user knows. The text stays the same if the
-    message doesn't show the story, only counts it.
-    """
-    link = _source_link(article, earlier)
-    if READ_ARTICLE in text:
-        if ALSO_REPORTED not in text:
-            text += f"\n\n{ALSO_REPORTED}"
-        return f"{text}\n• {link}: {escape_md(_truncate(article.title, 200))}"
-    ends = [
-        text.index(url) + len(url)
-        for a in earlier
-        if (url := f"]({escape_url(a.url)})") in text
+def add_sources(text: str, articles: list[Article]) -> str:
+    """Add the other articles of a story to a notification about its first one."""
+    links = [_source_link(a, articles[:i]) for i, a in enumerate(articles)][1:]
+    if not links:
+        return text
+    if len(links) > MAX_SOURCE_HEADLINES:
+        return f"{text}\n\n{ALSO_REPORTED}\n{' · '.join(links)}"
+    lines = [
+        f"• {link}: {escape_md(_truncate(a.title, 200))}" for link, a in zip(links, articles[1:])
     ]
-    return f"{text[:max(ends)]} · {link}{text[max(ends):]}" if ends else text
-
-
-def visible_length(text: str) -> int:
-    """Length as Telegram counts it for its limit: without link URLs and escapes."""
-    return len(re.sub(r"\\(.)", r"\1", re.sub(r"\]\((?:\\.|[^)\\])*\)", "]", text)))
+    return "\n".join([f"{text}\n\n{ALSO_REPORTED}", *lines])
 
 
 def _thread_body(thread: DigestThread) -> str:
@@ -150,11 +139,24 @@ def _thread_body(thread: DigestThread) -> str:
     return "\n\n".join(part for part in (overview, "\n".join(headlines)) if part)
 
 
+def _count_stories(stories: list[DigestStory]) -> str:
+    """Such as "4 new stories · 2 more reports on earlier ones"."""
+    told = sum(s.told for s in stories)
+    new = len(stories) - told
+    parts = []
+    if new:
+        parts.append("1 new story" if new == 1 else f"{new} new stories")
+    if told:
+        reports = "1 more report" if told == 1 else f"{told} more reports"
+        parts.append(f"{reports} on earlier {'ones' if new else 'stories'}")
+    return " · ".join(parts)
+
+
 def format_thread_update(thread: DigestThread) -> str:
     """Build a MarkdownV2 message with the news of one thread since its last message."""
     topics = escape_md(_truncate(", ".join(thread.topic_texts), 300))
     return (
-        f"🧵 *{escape_md(thread.title)}*\n_{len(thread.stories)} new stories_\n\n"
+        f"🧵 *{escape_md(thread.title)}*\n_{_count_stories(thread.stories)}_\n\n"
         f"{_thread_body(thread)}\n\n🏷 _{topics}_"
     )
 

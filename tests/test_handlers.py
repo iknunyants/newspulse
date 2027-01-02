@@ -5,7 +5,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from newspulse.bot import handlers
-from newspulse.db.models import SentMessage
 from newspulse.db.repository import Repository
 from newspulse.llm_client import LLMError
 from newspulse.matching.topics import TopicPreview, TopicProposal
@@ -183,7 +182,7 @@ async def test_show_all_pages(repo):
         await repo.set_article_story(a.id, a.id, "E", thread)
         await repo.mark_article_sent(a.id, topic.id)
         pairs.append((a.id, thread))
-    await repo.save_message(user.id, SentMessage(50, "text", None), pairs[::-1])
+    await repo.save_message(user.id, 50, pairs[::-1])
 
     chat = Chat(repo)
     chat.message.reply_text = AsyncMock()

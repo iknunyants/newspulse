@@ -7,7 +7,7 @@ from typing import AsyncIterator
 import aiosqlite
 
 from newspulse.db.migrations import init_db
-from newspulse.db.models import Article, SentMessage, TelegramChannel, Thread, Topic, User
+from newspulse.db.models import Article, TelegramChannel, Thread, Topic, User
 
 
 class Repository:
@@ -437,15 +437,28 @@ class Repository:
         ) as cur:
             return [(r["id"], r["event"]) for r in await cur.fetchall()]
 
-    async def is_story_queued(self, story_id: int, user_id: int, digest: bool) -> bool:
-        """Whether the user's next digest (or else thread update) will contain the story."""
-        table = "digest_queue" if digest else "thread_queue"
+    async def is_story_queued(self, story_id: int, user_id: int) -> bool:
+        """Whether the next update of a thread will contain the story."""
         async with self._conn.execute(
-            f"SELECT 1 FROM {table} q JOIN articles a ON a.id = q.article_id "
+            "SELECT 1 FROM thread_queue q JOIN articles a ON a.id = q.article_id "
             "WHERE a.story_id = ? AND q.user_id = ? LIMIT 1",
             (story_id, user_id),
         ) as cur:
             return await cur.fetchone() is not None
+
+    async def get_told_stories(self, user_id: int, story_ids: set[int | None]) -> set[int]:
+        """Those of the stories that the user already got an article about."""
+        marks = ",".join("?" * len(story_ids))
+        async with self._conn.execute(
+            "SELECT DISTINCT a.story_id FROM sent_articles s "
+            "JOIN topics t ON t.id = s.topic_id JOIN articles a ON a.id = s.article_id "
+            f"WHERE t.user_id = ? AND a.story_id IN ({marks}) "
+            # sent_articles also has what is still waiting in a queue
+            "AND a.id NOT IN (SELECT article_id FROM thread_queue WHERE user_id = ? "
+            "UNION SELECT article_id FROM digest_queue WHERE user_id = ?)",
+            (user_id, *story_ids, user_id, user_id),
+        ) as cur:
+            return {r["story_id"] for r in await cur.fetchall()}
 
     # --- Threads (ongoing events that stories belong to) ---
 
@@ -506,16 +519,18 @@ class Repository:
         ) as cur:
             return {r["id"]: r["title"] for r in await cur.fetchall()}
 
-    async def count_thread_stories(self, user_id: int, thread_id: int, hours: int) -> int:
-        """Stories of the thread the user got (or has queued) in the last hours."""
+    async def count_thread_news(
+        self, user_id: int, thread_id: int, hours: int
+    ) -> tuple[int, int]:
+        """(stories, articles) of the thread the user got (or has queued) in the last hours."""
         async with self._conn.execute(
-            "SELECT COUNT(DISTINCT a.story_id) FROM sent_articles s "
+            "SELECT COUNT(DISTINCT a.story_id), COUNT(DISTINCT a.id) FROM sent_articles s "
             "JOIN topics t ON t.id = s.topic_id JOIN articles a ON a.id = s.article_id "
             "WHERE t.user_id = ? AND a.thread_id = ? "
             "AND s.sent_at >= datetime('now', ? || ' hours')",
             (user_id, thread_id, f"-{hours}"),
         ) as cur:
-            return (await cur.fetchone())[0]
+            return tuple(await cur.fetchone())
 
     async def get_thread_message(self, user_id: int, thread_id: int) -> int | None:
         """Telegram ID of the last message the user got about the thread."""
@@ -602,59 +617,29 @@ class Repository:
     # --- Sent messages ---
 
     async def save_message(
-        self, user_id: int, message: SentMessage, stories: list[tuple[int, int | None]]
+        self, user_id: int, message_id: int, stories: list[tuple[int, int | None]]
     ) -> None:
         """Remember a message and the (story_id, thread_id) pairs it stands for."""
         await self._conn.execute(
-            "INSERT INTO sent_messages (user_id, message_id, text, markup_json) "
-            "VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE "
-            "SET text = excluded.text, markup_json = excluded.markup_json",
-            (user_id, message.message_id, message.text, message.markup_json),
+            "INSERT OR IGNORE INTO sent_messages (user_id, message_id) VALUES (?, ?)",
+            (user_id, message_id),
         )
         await self._conn.executemany(
             "INSERT OR REPLACE INTO message_stories "
             "(user_id, message_id, position, story_id, thread_id) VALUES (?, ?, ?, ?, ?)",
-            [(user_id, message.message_id, i, *story) for i, story in enumerate(stories)],
+            [(user_id, message_id, i, *story) for i, story in enumerate(stories)],
         )
         await self._commit()
 
-    async def get_story_message(self, user_id: int, story_id: int) -> SentMessage | None:
-        """The last message that told the user about the story."""
+    async def get_story_message(self, user_id: int, story_id: int) -> int | None:
+        """Telegram ID of the message that first told the user about the story."""
         async with self._conn.execute(
-            "SELECT m.message_id, m.text, m.markup_json FROM message_stories s "
-            "JOIN sent_messages m ON m.user_id = s.user_id AND m.message_id = s.message_id "
-            "WHERE s.user_id = ? AND s.story_id = ? ORDER BY m.message_id DESC LIMIT 1",
+            "SELECT MIN(message_id) AS message_id FROM message_stories "
+            "WHERE user_id = ? AND story_id = ?",
             (user_id, story_id),
         ) as cur:
             row = await cur.fetchone()
-        return SentMessage(**row) if row else None
-
-    async def update_message(self, user_id: int, message_id: int, text: str) -> None:
-        await self._conn.execute(
-            "UPDATE sent_messages SET text = ? WHERE user_id = ? AND message_id = ?",
-            (text, user_id, message_id),
-        )
-        await self._commit()
-
-    async def remove_message_markup(self, user_id: int, message_id: int) -> None:
-        await self._conn.execute(
-            "UPDATE sent_messages SET markup_json = NULL WHERE user_id = ? AND message_id = ?",
-            (user_id, message_id),
-        )
-        await self._commit()
-
-    async def get_story_articles(
-        self, user_id: int, story_id: int
-    ) -> list[tuple[Article, list[Topic]]]:
-        """The story's articles the user was told about, with the topics they match."""
-        async with self._conn.execute(
-            f"SELECT {self._QUEUE_COLS} FROM articles a "
-            "JOIN sent_articles s ON s.article_id = a.id "
-            "JOIN topics t ON t.id = s.topic_id AND t.user_id = ? "
-            "WHERE a.story_id = ? ORDER BY a.id, t.id",
-            (user_id, story_id),
-        ) as cur:
-            return self._group_queue(await cur.fetchall())
+        return row["message_id"]
 
     async def get_message_thread(
         self, user_id: int, message_id: int, thread_id: int

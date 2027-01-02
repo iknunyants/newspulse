@@ -62,13 +62,6 @@ class Thread:
 
 
 @dataclass
-class SentMessage:
-    message_id: int
-    text: str
-    markup_json: str | None  # the inline keyboard, which an edit has to send again
-
-
-@dataclass
 class TelegramChannel:
     id: int
     username: str

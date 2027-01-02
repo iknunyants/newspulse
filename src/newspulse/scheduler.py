@@ -15,7 +15,7 @@ from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
 from newspulse.bot.languages import ANNOUNCEMENT, SCREEN_TEXT, language_keyboard
 from newspulse.config import settings
-from newspulse.db.models import Article, SentMessage, Topic, User
+from newspulse.db.models import Article, Topic, User
 from newspulse.db.repository import Repository
 from newspulse.digest import (
     DigestEntry,
@@ -28,17 +28,14 @@ from newspulse.digest import (
 )
 from newspulse.formatting import (
     DIGEST_TOP_STORIES,
-    MAX_MESSAGE_LENGTH,
-    READ_ARTICLE,
     THREAD_HEADLINES,
-    add_source,
+    add_sources,
     escape_md,
     format_digest_chunks,
     format_notification,
     format_thread_update,
     hides_something,
     source_name,
-    visible_length,
 )
 from newspulse.health import HealthMonitor
 from newspulse.llm_client import LLMError
@@ -127,36 +124,6 @@ async def _send_message(
     return SendResult.FAILED, None
 
 
-async def _edit_message(
-    bot: Bot, telegram_id: int, message_id: int, text: str, **kwargs
-) -> SendResult:
-    """Change a sent message. Telegram doesn't notify the user about it."""
-    for _ in range(4):
-        try:
-            await bot.edit_message_text(
-                chat_id=telegram_id, message_id=message_id, text=text,
-                parse_mode="MarkdownV2", **kwargs,
-            )
-            return SendResult.SENT
-        except RetryAfter as e:
-            wait = e.retry_after
-            if isinstance(wait, datetime.timedelta):
-                wait = wait.total_seconds()
-            if wait > 120:
-                return SendResult.FAILED
-            await asyncio.sleep(wait + 1)
-        except Forbidden:
-            return SendResult.BLOCKED
-        except BadRequest as e:
-            # Usually the user deleted the message; retrying can't help
-            logger.warning("Could not edit message %d of %d: %s", message_id, telegram_id, e)
-            return SendResult.SENT
-        except TelegramError as e:
-            logger.error("Failed to edit message %d of %d: %s", message_id, telegram_id, e)
-            return SendResult.FAILED
-    return SendResult.FAILED
-
-
 async def _send_stories(
     repo: Repository,
     bot: Bot,
@@ -165,22 +132,21 @@ async def _send_stories(
     text: str,
     stories: list[tuple[int, int | None]],
     thread_id: int | None = None,
-    reply_markup: InlineKeyboardMarkup | None = None,
+    reply_to: int | None = None,
     **kwargs,
 ) -> SendResult:
     """Send a message about stories, given as (story_id, thread_id) pairs, and remember it.
 
-    With a thread_id, it replies to the last message the user got about that thread.
+    With a thread_id, it replies to the last message the user got about that thread,
+    unless reply_to names another one.
     """
-    previous = await repo.get_thread_message(user_id, thread_id) if thread_id else None
-    result, message_id = await _send_message(
-        bot, telegram_id, text, reply_to=previous, reply_markup=reply_markup, **kwargs
-    )
+    if thread_id and reply_to is None:
+        reply_to = await repo.get_thread_message(user_id, thread_id)
+    result, message_id = await _send_message(bot, telegram_id, text, reply_to=reply_to, **kwargs)
     if message_id is not None:
         if thread_id:
             await repo.set_thread_message(user_id, thread_id, message_id)
-        markup_json = reply_markup.to_json() if reply_markup else None
-        await repo.save_message(user_id, SentMessage(message_id, text, markup_json), stories)
+        await repo.save_message(user_id, message_id, stories)
     return result
 
 
@@ -188,7 +154,11 @@ async def _send_notification(
     repo: Repository, bot: Bot, user_id: int, telegram_id: int, topics: list[Topic],
     articles: list[Article],
 ) -> SendResult:
-    """Send a notification about one story. The first article is shown, others are linked."""
+    """Send a notification about one story. The first article is shown, others are linked.
+
+    If the user knows the story from another article, it replies to the message about that
+    one and arrives without a sound.
+    """
     spoken = (await repo.get_user_by_id(user_id)).spoken
     [article] = await translate_articles(repo, articles[:1], spoken, summaries=True)
     others = await translate_articles(repo, articles[1:], spoken)
@@ -201,8 +171,8 @@ async def _send_notification(
         forwarded_from=article.forwarded_from,
         translated_from=article.translated_from,
     )
-    for i, other in enumerate(others, 1):
-        text = add_source(text, other, articles[:i])
+    text = add_sources(text, [article, *others])
+    told = bool(await repo.get_told_stories(user_id, {article.story_id}))
     feedback_kb = InlineKeyboardMarkup([[
         InlineKeyboardButton("👍", callback_data=f"fb:1:{article.id}"),
         InlineKeyboardButton("👎", callback_data=f"fb:0:{article.id}"),
@@ -211,36 +181,10 @@ async def _send_notification(
         repo, bot, user_id, telegram_id, text,
         stories=[(article.story_id, None)] if article.story_id else [],
         thread_id=article.thread_id,
+        reply_to=await repo.get_story_message(user_id, article.story_id) if told else None,
+        disable_notification=told,
         disable_web_page_preview=False, reply_markup=feedback_kb,
     )
-
-
-async def _add_source(
-    repo: Repository,
-    bot: Bot,
-    user_id: int,
-    telegram_id: int,
-    article: Article,
-    message: SentMessage,
-) -> SendResult:
-    """Add an article to the message in which the user got its story."""
-    earlier = [a for a, _ in await repo.get_story_articles(user_id, article.story_id)]
-    spoken = (await repo.get_user_by_id(user_id)).spoken
-    [translated] = await translate_articles(repo, [article], spoken)
-    text = add_source(message.text, translated, earlier)
-    # If the message only counts the story, its "Show all" list has the article
-    if text == message.text or visible_length(text) > MAX_MESSAGE_LENGTH:
-        return SendResult.SENT
-    markup = None
-    if message.markup_json:
-        markup = InlineKeyboardMarkup.de_json(json.loads(message.markup_json), bot)
-    result = await _edit_message(
-        bot, telegram_id, message.message_id, text, reply_markup=markup,
-        disable_web_page_preview=READ_ARTICLE not in text,
-    )
-    if result is SendResult.SENT:
-        await repo.update_message(user_id, message.message_id, text)
-    return result
 
 
 def _show_all_keyboard(threads: list[DigestThread]) -> InlineKeyboardMarkup | None:
@@ -384,11 +328,22 @@ async def _match_article(
     return matches
 
 
-async def _is_thread_busy(repo: Repository, user_id: int, article: Article) -> bool:
+async def _should_wait(repo: Repository, user_id: int, article: Article) -> bool:
+    """Whether the article should wait for the next update of its thread.
+
+    New stories wait if the user recently got many stories of the thread. Further reports
+    of a known story wait sooner: if the user recently got as many articles.
+    """
     if article.thread_id is None:
         return False
-    count = await repo.count_thread_stories(user_id, article.thread_id, THREAD_BUSY_HOURS)
-    return count >= THREAD_BUSY_STORIES
+    if await repo.is_story_queued(article.story_id, user_id):
+        return True
+    stories, articles = await repo.count_thread_news(
+        user_id, article.thread_id, THREAD_BUSY_HOURS
+    )
+    if await repo.get_told_stories(user_id, {article.story_id}):
+        return articles >= THREAD_BUSY_STORIES
+    return stories >= THREAD_BUSY_STORIES and not article.major
 
 
 async def _deliver(
@@ -398,28 +353,9 @@ async def _deliver(
     user_id: int,
     prefs: _UserPrefs,
     topics: list[Topic],
-) -> SendResult | None:
-    """Send the article, or queue it for the digest or the next update of a busy thread.
-
-    Returns None if the user knows the story; the article is then added to the message in
-    which they got it.
-    """
-    if await repo.is_story_queued(article.story_id, user_id, prefs.digest):
-        queue = True
-    elif message := await repo.get_story_message(user_id, article.story_id):
-        result = await _add_source(repo, bot, user_id, prefs.telegram_id, article, message)
-        if result is not SendResult.SENT:
-            return result
-        async with repo.batch():
-            for t in topics:
-                await repo.mark_article_sent(article.id, t.id)
-        return None
-    else:
-        # A new story, or one the user got before messages were remembered
-        queue = prefs.digest or (
-            not article.major and await _is_thread_busy(repo, user_id, article)
-        )
-
+) -> SendResult:
+    """Send the article, or queue it for the digest or the next update of a busy thread."""
+    queue = prefs.digest or await _should_wait(repo, user_id, article)
     if not queue:
         result = await _send_notification(
             repo, bot, user_id, prefs.telegram_id, topics, [article]
@@ -488,8 +424,6 @@ async def _match_and_deliver(repo: Repository, bot: Bot, health: HealthMonitor) 
 
         for user_id, topics in matches.items():
             result = await _deliver(repo, bot, article, user_id, waiting[user_id], topics)
-            if result is None:
-                continue
             logger.info(
                 "Article %r for user %d: %s (%s).",
                 article.title, user_id, result.value, ", ".join(t.topic_text for t in topics),
@@ -577,7 +511,8 @@ async def _send_thread_updates(repo: Repository, bot: Bot) -> None:
     for user_id, thread_id in await repo.get_due_thread_updates(settings.thread_update_minutes):
         user = await repo.get_user_by_id(user_id)
         items = await repo.get_thread_queue(user_id, thread_id)
-        stories = group_stories(items)
+        told = await repo.get_told_stories(user_id, {a.story_id for a, _ in items})
+        stories = group_stories(items, told)
         if len(stories) == 1:
             result = await _send_notification(
                 repo, bot, user_id, user.telegram_id, items[0][1], stories[0].articles
@@ -593,6 +528,7 @@ async def _send_thread_updates(repo: Repository, bot: Bot) -> None:
                 repo, bot, user_id, user.telegram_id, format_thread_update(thread),
                 stories=_story_ids([thread]),
                 thread_id=thread_id,
+                disable_notification=thread.told,
                 reply_markup=_show_all_keyboard([thread] if hides_something(thread) else []),
                 disable_web_page_preview=True,
             )
@@ -727,7 +663,8 @@ async def send_digests(
             {a.thread_id for a, _ in items if a.thread_id is not None}
         )
         titles = await translate_titles(repo, titles, user.spoken)
-        stories = await rank_stories(group_threads(group_stories(items), titles))
+        told = await repo.get_told_stories(user.id, {a.story_id for a, _ in items})
+        stories = await rank_stories(group_threads(group_stories(items, told), titles))
         for entry in stories[:DIGEST_TOP_STORIES]:
             if isinstance(entry, DigestThread):
                 await summarise_thread(entry, _overview_language(user))

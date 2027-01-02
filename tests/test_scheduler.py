@@ -38,7 +38,6 @@ def bot():
     ids = itertools.count(101)
     return MagicMock(
         send_message=AsyncMock(side_effect=lambda **_: MagicMock(message_id=next(ids))),
-        edit_message_text=AsyncMock(),
     )
 
 
@@ -165,7 +164,7 @@ async def test_one_call_covers_all_users_and_routes_by_topic(repo, bot, llm, mon
     assert [c.kwargs["chat_id"] for c in bot.send_message.await_args_list] == [1, 2]
 
 
-async def test_same_story_is_sent_once_per_user(repo, bot, llm, monkeypatch):
+async def test_each_source_of_a_story_is_a_separate_post(repo, bot, llm, monkeypatch):
     await add_user(repo, 1)
     await add_user(repo, 2, ["APA"])  # doesn't follow the source of the first article
     await repo.update_scrape_time("APA")
@@ -175,14 +174,15 @@ async def test_same_story_is_sent_once_per_user(repo, bot, llm, monkeypatch):
     await run(repo, bot, monkeypatch, scraped("https://e.com/1"),
               scraped("https://e.com/2", source="APA"))
     await run(repo, bot, monkeypatch, scraped("https://e.com/3"))
-    sent = [(c.kwargs["chat_id"], c.kwargs["text"]) for c in bot.send_message.await_args_list]
-    assert [chat_id for chat_id, _ in sent] == [1, 2]
-    assert "BBC World" in sent[0][1] and "APA" in sent[1][1]
-    # The second article from BBC World is added to both messages
-    edits = {c.kwargs["chat_id"]: c.kwargs for c in bot.edit_message_text.await_args_list}
-    assert edits[1]["message_id"] == 101
-    assert "• [BBC World 2](https://e.com/3): Armenia news" in edits[1]["text"]
-    assert 2 not in edits, "user 2 doesn't follow BBC World"
+    first, apa, late = [m for m in sent(bot) if m["chat_id"] == 1]
+    assert "e.com/1" in first["text"] and "e.com/2" in apa["text"] and "e.com/3" in late["text"]
+    assert not first["disable_notification"] and "reply_parameters" not in first
+    for repeat in (apa, late):
+        assert repeat["disable_notification"], "only the first report makes a sound"
+        assert repeat["reply_parameters"].message_id == 101
+    [other] = [m for m in sent(bot) if m["chat_id"] == 2]
+    assert "e.com/2" in other["text"], "user 2 doesn't follow BBC World"
+    assert not other["disable_notification"], "for user 2 it is the first report"
 
 
 async def test_digest_lists_a_story_once_with_all_sources(repo, bot, llm, monkeypatch):
@@ -203,11 +203,12 @@ async def test_digest_lists_a_story_once_with_all_sources(repo, bot, llm, monkey
     assert "[BBC World](https://e.com/1) · [APA](https://e.com/2)" in text
     assert "2\\." not in text
 
-    # The story was in a digest already, so a late article is added there
+    # A late article goes into the next digest, as a story the user knows
     await run(repo, bot, monkeypatch, scraped("https://e.com/3"))
-    assert await repo.get_digest_queue(user.id) == []
-    edit = bot.edit_message_text.await_args.kwargs
-    assert "[APA](https://e.com/2) · [BBC World 2](https://e.com/3)" in edit["text"]
+    await scheduler.send_digests(repo, bot)
+    assert "[BBC World](https://e.com/3)" in sent(bot)[1]["text"]
+    [[story]] = scheduler.rank_stories.await_args.args
+    assert story.told
 
 
 async def test_unusable_description_still_delivers(repo, bot, llm, monkeypatch):
@@ -244,7 +245,7 @@ async def test_old_news_not_announced(repo, bot, llm, monkeypatch, gap_hours, ar
     assert bot.send_message.await_count == expected
 
 
-async def test_channel_repost_sent_once_only_to_followers_of_both(repo, bot, llm, monkeypatch):
+async def test_channel_repost_is_silent_for_followers_of_both(repo, bot, llm, monkeypatch):
     await add_user(repo, 1, ["tg:a", "tg:b"])
     await add_user(repo, 2, ["tg:b"])
     text = "The same long post about Armenia in two channels"
@@ -253,9 +254,8 @@ async def test_channel_repost_sent_once_only_to_followers_of_both(repo, bot, llm
         for ch in ("a", "b")
     ]
     await run(repo, bot, monkeypatch, *posts)
-    assert sorted(c.kwargs["chat_id"] for c in bot.send_message.await_args_list) == [1, 2]
-    [edit] = bot.edit_message_text.await_args_list
-    assert edit.kwargs["chat_id"] == 1 and "[@b](https://t.me/b/1)" in edit.kwargs["text"]
+    messages = [(m["chat_id"], m["disable_notification"]) for m in sent(bot)]
+    assert sorted(messages) == [(1, False), (1, True), (2, False)]
 
 
 async def test_forward_all_works_in_outage_without_duplicate(repo, bot, llm, monkeypatch):
@@ -486,34 +486,55 @@ def same_story(monkeypatch):
     scheduler.find_same_story.side_effect = lambda event, known: known[0][0] if known else None
 
 
-async def test_edit_keeps_buttons_and_collects_sources(repo, bot, llm, monkeypatch):
-    user, _ = await add_user(repo)
-    same_story(monkeypatch)
-    await run(repo, bot, monkeypatch, scraped("https://e.com/1"))
-    await run(repo, bot, monkeypatch, scraped("https://e.com/2"))
-    await repo.remove_message_markup(user.id, 101)  # the user voted
-    await run(repo, bot, monkeypatch, scraped("https://e.com/3"))
-    first, second = [c.kwargs for c in bot.edit_message_text.await_args_list]
-    assert first["reply_markup"].inline_keyboard[0][0].callback_data.startswith("fb:1:")
-    assert second["reply_markup"] is None
-    assert "e.com/2" in second["text"] and "e.com/3" in second["text"]
-    await run(repo, bot, monkeypatch)
-    assert bot.edit_message_text.await_count == 2
-
-
-@pytest.mark.parametrize("error,edits", [
-    (TimedOut(), 2),  # tried again in the next cycle
-    (BadRequest("Message to edit not found"), 1),
-])
-async def test_failed_edit(repo, bot, llm, monkeypatch, error, edits):
+async def test_story_from_before_messages_were_remembered(repo, bot, llm, monkeypatch):
     await add_user(repo)
     same_story(monkeypatch)
     await run(repo, bot, monkeypatch, scraped("https://e.com/1"))
-    bot.edit_message_text.side_effect = [error, None]
+    await repo._conn.execute("DELETE FROM message_stories")
+    await repo._conn.execute("DELETE FROM thread_messages")
     await run(repo, bot, monkeypatch, scraped("https://e.com/2"))
+    assert sent(bot)[1]["disable_notification"] and "reply_parameters" not in sent(bot)[1]
+
+
+async def test_many_reports_of_one_story_are_collected(repo, bot, one_thread, monkeypatch):
+    await add_user(repo)
+    same_story(monkeypatch)
+    await run(repo, bot, monkeypatch, *stories(*range(6)))
+    assert len(sent(bot)) == 3, "the first report and two more, then they wait"
+    await make_due(repo)
     await run(repo, bot, monkeypatch)
-    assert bot.edit_message_text.await_count == edits
-    assert bot.send_message.await_count == 1
+    [update] = sent(bot)[3:]
+    assert all(f"e.com/{n})" in update["text"] for n in (3, 4, 5))
+    assert update["disable_notification"] and update["reply_parameters"].message_id == 101
+
+    # Reports don't delay a new story
+    scheduler.find_same_story.side_effect = None
+    await run(repo, bot, monkeypatch, *stories(7))
+    assert "Story 7" in sent(bot)[-1]["text"] and not sent(bot)[-1]["disable_notification"]
+
+
+async def test_update_tells_new_stories_from_known_ones(repo, bot, one_thread, monkeypatch):
+    await add_user(repo)
+    await run(repo, bot, monkeypatch, *stories(1, 2, 3))
+    first, second = [s[0] for s in (await repo.get_recent_stories())][:2]
+    for n, known in ((11, first), (12, second)):
+        scheduler.find_same_story.return_value = known
+        await run(repo, bot, monkeypatch, *stories(n))
+    await make_due(repo)
+    await run(repo, bot, monkeypatch)
+    update = sent(bot)[-1]
+    assert "_2 more reports on earlier stories_" in update["text"]
+    assert update["disable_notification"]
+
+    scheduler.find_same_story.return_value = first
+    await run(repo, bot, monkeypatch, *stories(13))
+    scheduler.find_same_story.return_value = None
+    await run(repo, bot, monkeypatch, *stories(14))
+    await make_due(repo)
+    await run(repo, bot, monkeypatch)
+    update = sent(bot)[-1]
+    assert "_1 new story · 1 more report on earlier ones_" in update["text"]
+    assert not update["disable_notification"]
 
 
 async def test_show_all_has_every_story_and_late_sources(repo, bot, one_thread, monkeypatch):
@@ -530,19 +551,9 @@ async def test_show_all_has_every_story_and_late_sources(repo, bot, one_thread, 
     hidden = (await repo.get_recent_stories())[-1][0]
     scheduler.find_same_story.return_value = hidden
     await run(repo, bot, monkeypatch, scraped("https://e.com/late"))
-    bot.edit_message_text.assert_not_awaited()
     listed = await repo.get_message_thread(user.id, 104, int(thread_id))
     assert len({a.story_id for a, _ in listed}) == 12
     assert "https://e.com/late" in {a.url for a, _ in listed}
-
-
-async def test_source_of_a_story_without_known_message_is_sent(repo, bot, llm, monkeypatch):
-    await add_user(repo)
-    same_story(monkeypatch)
-    await run(repo, bot, monkeypatch, scraped("https://e.com/1"))
-    await repo._conn.execute("DELETE FROM message_stories")  # as before messages were stored
-    await run(repo, bot, monkeypatch, scraped("https://e.com/2"))
-    assert bot.send_message.await_count == 2
 
 
 @pytest.mark.parametrize("digest", [True, False])

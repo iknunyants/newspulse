@@ -18,6 +18,7 @@ DIGEST_THREAD_STORIES = 3
 class DigestStory:
     articles: list[Article]  # oldest first; the first one is shown, the others are linked
     topic_texts: list[str]
+    told: bool = False  # the user already got another article about it
 
     @property
     def label(self) -> str:
@@ -42,6 +43,10 @@ class DigestThread:
         return list(dict.fromkeys(t for s in self.stories for t in s.topic_texts))
 
     @property
+    def told(self) -> bool:
+        return all(s.told for s in self.stories)
+
+    @property
     def label(self) -> str:
         return f"{self.title} (thread of {len(self.stories)} stories)"
 
@@ -49,11 +54,17 @@ class DigestThread:
 DigestEntry = DigestStory | DigestThread
 
 
-def group_stories(items: list[tuple[Article, list[Topic]]]) -> list[DigestStory]:
-    """Combine queued articles that report the same event."""
+def group_stories(
+    items: list[tuple[Article, list[Topic]]], told: set[int] = frozenset()
+) -> list[DigestStory]:
+    """Combine queued articles that report the same event.
+
+    told are the stories the user already got another article about.
+    """
     stories: dict[int, DigestStory] = {}
     for article, topics in items:
-        story = stories.setdefault(article.story_id or article.id, DigestStory([], []))
+        story_id = article.story_id or article.id
+        story = stories.setdefault(story_id, DigestStory([], [], story_id in told))
         story.articles.append(article)
         story.topic_texts += [
             t.topic_text for t in topics if t.topic_text not in story.topic_texts
@@ -82,15 +93,22 @@ async def summarise_thread(thread: DigestThread, language: str) -> None:
     """Write the thread's overview and put its most important stories first.
 
     If the LLM can't, there is no overview and stories with more sources come first.
+    Stories the user already got another article about always come last.
     """
-    numbered = "\n".join(f"{i}. {s.label}" for i, s in enumerate(thread.stories, 1))
+    some_told = any(s.told for s in thread.stories) and not thread.told
+    numbered = "\n".join(
+        f"{i}. {s.label}{' [known]' if some_told and s.told else ''}"
+        for i, s in enumerate(thread.stories, 1)
+    )
+    known_rule = "Leave out the [known] ones, which the reader has read. " if some_told else ""
     prompt = (
         f"A reader follows the event \"{thread.title}\". These are the new stories about it "
         f"since the last update, oldest first:\n{numbered}\n\n"
         "Return ONLY a JSON object with these keys:\n"
         f'"overview": what changed, in {language}, in 2 to 5 short sentences with the most '
         "important first. Use only facts from the stories. Say who claims something if it "
-        "isn't confirmed, and say so if stories contradict each other. No introduction.\n"
+        f"isn't confirmed, and say so if stories contradict each other. {known_rule}"
+        "No introduction.\n"
         f'"top": a JSON array with the numbers of the {THREAD_HEADLINES} stories that matter '
         "most, the most important first. Don't pick two about the same thing."
     )
@@ -111,13 +129,14 @@ async def summarise_thread(thread: DigestThread, language: str) -> None:
     rest = [n for n in range(1, len(thread.stories) + 1) if n not in top]
     rest.sort(key=lambda n: len({a.source for a in thread.stories[n - 1].articles}), reverse=True)
     thread.overview = overview
-    thread.stories = [thread.stories[n - 1] for n in top + rest]
+    thread.stories = sorted((thread.stories[n - 1] for n in top + rest), key=lambda s: s.told)
 
 
 async def rank_stories(stories: list[DigestEntry]) -> list[DigestEntry]:
     """Sort stories from most to least important.
 
-    If the LLM can't rank them, stories covered by more sources come first.
+    If the LLM can't rank them, stories covered by more sources come first. Stories the
+    user already got another article about come last.
     """
     stories = sorted(stories, key=lambda s: len({a.source for a in s.articles}), reverse=True)
     if len(stories) < 2:
@@ -156,4 +175,4 @@ async def rank_stories(stories: list[DigestEntry]) -> list[DigestEntry]:
         logger.error("Digest ranking failed, sorting by number of sources: %s", e)
         order = []
     order += [n for n in range(1, len(stories) + 1) if n not in order]
-    return [stories[n - 1] for n in order]
+    return sorted((stories[n - 1] for n in order), key=lambda s: s.told)

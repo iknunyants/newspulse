@@ -5,12 +5,11 @@ from newspulse.db.models import Article
 from newspulse.digest import DigestStory, DigestThread
 from newspulse.formatting import (
     DIGEST_TOP_STORIES,
-    add_source,
+    add_sources,
     format_digest_chunks,
     format_notification,
     format_story_page,
     format_thread_update,
-    visible_length,
 )
 
 
@@ -113,25 +112,22 @@ def test_thread_in_digest_counts_as_one_entry():
     assert _unclosed_entities(msg) == []
 
 
-def test_add_source_to_notification():
-    first, second, third = story(sources=("BBC World", "APA", "APA")).articles
-    text = format_notification("Title", "Text.", "BBC World", first.url, ["Armenia"])
-    text = add_source(text, second, [first])
-    text = add_source(text, third, [first, second])
+def test_notification_with_more_sources_than_fit():
+    text = add_sources("Text", story(sources=["APA"] * 120).articles)
+    assert "[APA 120](https://e.com/a_b/1/119)" in text and "Title" not in text
+    assert len(re.sub(r"\]\([^)]*\)", "]", text)) < 4096 - 1500, "leaves room for the article"
+
+
+def test_add_sources_to_notification():
+    articles = story(sources=("BBC World", "APA", "APA")).articles
+    text = format_notification("Title", "Text.", "BBC World", articles[0].url, ["Armenia"])
+    assert add_sources(text, articles[:1]) == text
+    text = add_sources(text, articles)
     assert text.count("Also reported by") == 1
     assert text.endswith(
         "• [APA](https://e.com/a_b/1/1): Title\n• [APA 2](https://e.com/a_b/1/2): Title"
     )
     assert _unclosed_entities(text) == []
-
-
-def test_add_source_to_digest_goes_to_the_right_story():
-    digest_story = story(2, sources=("BBC World", "Hetq"))
-    [(text, _)] = format_digest_chunks([story(1), digest_story, story(3)])
-    new = Article(9, "", "APA", "T", "https://e.com/(new)", "", None, "")
-    changed = add_source(text, new, digest_story.articles)
-    assert "[Hetq](https://e.com/a_b/2/1) · [APA](https://e.com/(new\\))\n\n*3" in changed
-    assert add_source(text, new, [new]) == text, "a story that isn't shown changes nothing"
 
 
 def test_story_page_lists_every_source():
@@ -140,7 +136,3 @@ def test_story_page_lists_every_source():
     pages = [format_story_page("War", stories, p) for p in range(3)]
     assert "page 3 of 3" in pages[2] and "23\\. Title 22" in pages[2]
     assert sum(p.count("[BBC World]") for p in pages) == 23
-
-
-def test_visible_length_ignores_urls_and_escapes():
-    assert visible_length("a\\.b [x](https://e.com/(1\\)) c") == len("a.b [x] c")

@@ -678,7 +678,6 @@ async def feedback_callback(
     label = "👍 Relevant" if relevant else "👎 Not relevant"
     # Remove the feedback buttons; preserve the original message formatting
     await query.answer(label)
-    await repo.remove_message_markup(user.id, query.message.message_id)
     await query.edit_message_reply_markup(reply_markup=None)
 
 
