@@ -16,6 +16,15 @@ _ATTEMPTS = 4
 _RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 
 
+# For prompts that retell news. Without it, models "correct" what changed after their training:
+# a new leader became "the son of the leader" again.
+TRUST_THE_TEXT = (
+    "The news is more recent than your knowledge, so the text is right where they differ. "
+    "Give people exactly the offices, titles and family ties that the text gives them, and "
+    "don't add any that it doesn't mention."
+)
+
+
 class LLMError(Exception):
     """The API gave no completion (network, quota, billing or provider failure)."""
 

@@ -7,7 +7,7 @@ from collections import Counter
 
 from newspulse.config import settings
 from newspulse.db.models import Article
-from newspulse.llm_client import complete, parse_json
+from newspulse.llm_client import TRUST_THE_TEXT, complete, parse_json
 from newspulse.matching.relevance import article_prompt
 
 logger = logging.getLogger(__name__)
@@ -33,7 +33,8 @@ async def describe_article(article: Article) -> tuple[str, str]:
         "Return ONLY a JSON object with these keys:\n"
         '"event": the news in one short English sentence with the key names, places and '
         "numbers.\n"
-        '"summary": a concise 2-3 sentence summary in the same language as the article.'
+        '"summary": a concise 2-3 sentence summary in the same language as the article.\n'
+        f"{TRUST_THE_TEXT}"
     )
     text = await complete(prompt, model=settings.llm_model, temperature=0, max_tokens=1024)
     try:
