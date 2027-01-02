@@ -1,5 +1,6 @@
 """Tests for the scrape -> store -> match -> deliver pipeline with fake LLM and Telegram."""
 import datetime
+import itertools
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -12,6 +13,7 @@ from newspulse.db.repository import Repository
 from newspulse.llm_client import LLMError
 from newspulse.matching import relevance
 from newspulse.matching.relevance import RelevanceUnavailable
+from newspulse.matching.threads import Placement
 from newspulse.scrapers.base import ScrapedArticle
 from newspulse.scrapers.rss import RssScraper
 
@@ -27,21 +29,32 @@ async def repo(tmp_path: Path):
     await r.close()
 
 
+MESSAGE = MagicMock(message_id=1)
+
+
 @pytest.fixture
 def bot():
-    return MagicMock(send_message=AsyncMock())
+    """Telegram gives every message its own ID."""
+    ids = itertools.count(101)
+    return MagicMock(send_message=AsyncMock(
+        side_effect=lambda **_: MagicMock(message_id=next(ids))
+    ))
 
 
 @pytest.fixture
 def llm(monkeypatch):
     """Relevance check that says yes to everything; tests override side_effect.
 
-    Every article is its own story, and digests keep the order of their stories.
+    Every article is its own story and thread, and digests keep the order of their stories.
     """
     check = AsyncMock(side_effect=all_topics)
     monkeypatch.setattr(scheduler, "find_relevant_topics", check)
     monkeypatch.setattr(scheduler, "describe_article", AsyncMock(return_value=("Event", "")))
     monkeypatch.setattr(scheduler, "find_same_story", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        scheduler, "place_story", AsyncMock(return_value=Placement(None, "Thread", False))
+    )
+    monkeypatch.setattr(scheduler, "summarise_thread", AsyncMock())
     monkeypatch.setattr(scheduler, "rank_stories", AsyncMock(side_effect=lambda s: s))
     return check
 
@@ -108,7 +121,7 @@ async def test_outage_holds_articles_then_delivers(repo, bot, llm, monkeypatch):
 async def test_held_article_not_resent_to_users_already_served(repo, bot, llm, monkeypatch):
     await add_user(repo, 1)
     await add_user(repo, 2)
-    bot.send_message.side_effect = [None, TimedOut(), None]
+    bot.send_message.side_effect = [MESSAGE, TimedOut(), MESSAGE]
     await run(repo, bot, monkeypatch, scraped())
     await run(repo, bot, monkeypatch)
     assert [c.kwargs["chat_id"] for c in bot.send_message.await_args_list] == [1, 2, 2]
@@ -116,14 +129,14 @@ async def test_held_article_not_resent_to_users_already_served(repo, bot, llm, m
 
 async def test_rate_limit_waits_and_retries(repo, bot, llm, sleep, monkeypatch):
     await add_user(repo)
-    bot.send_message.side_effect = [RetryAfter(13), None]
+    bot.send_message.side_effect = [RetryAfter(13), MESSAGE]
     await run(repo, bot, monkeypatch, scraped())
     assert bot.send_message.await_count == 2
     sleep.assert_awaited_once_with(14)
 
 
 async def test_rejected_formatting_falls_back_to_plain_text(bot):
-    bot.send_message.side_effect = [BadRequest("Can't parse entities"), None]
+    bot.send_message.side_effect = [BadRequest("Can't parse entities"), MESSAGE]
     result = await scheduler._send(bot, 1, "Hello\\.")
     assert result is scheduler.SendResult.SENT
     last = bot.send_message.await_args.kwargs
@@ -258,12 +271,13 @@ async def test_digest_keeps_only_undelivered_articles(repo, bot, llm, monkeypatc
     bot.send_message.assert_not_awaited()
     assert len(await repo.get_digest_queue(user.id)) == 20
 
-    bot.send_message.side_effect = [None, TimedOut()]
+    bot.send_message.side_effect = [MESSAGE, TimedOut()]
     await scheduler.send_digests(repo, bot)
     left = len(await repo.get_digest_queue(user.id))
     assert 0 < left < 20
 
     bot.send_message.side_effect = None
+    bot.send_message.return_value = MESSAGE
     await scheduler.send_digests(repo, bot)
     assert await repo.get_digest_queue(user.id) == []
 
@@ -311,3 +325,136 @@ async def test_blocked_user_digest_is_not_retried(repo, bot, llm, monkeypatch):
     await scheduler.send_digests(repo, bot)
     await scheduler.send_digests(repo, bot)
     assert bot.send_message.await_count == 1
+
+
+@pytest.fixture
+def one_thread(llm):
+    """All stories belong to one thread; titles that start with MAJOR are major."""
+    scheduler.describe_article.side_effect = lambda article: (article.title, "")
+
+    def place(event, threads):
+        return Placement(threads[0].id if threads else None, "The War", event.startswith("MAJOR"))
+
+    scheduler.place_story.side_effect = place
+
+
+def stories(*numbers, title="Story"):
+    return [scraped(f"https://e.com/{n}", title=f"{title} {n}") for n in numbers]
+
+
+async def make_due(repo):
+    await repo._conn.execute("UPDATE thread_queue SET queued_at = datetime('now', '-61 minutes')")
+
+
+def sent(bot):
+    return [c.kwargs for c in bot.send_message.await_args_list]
+
+
+async def test_busy_thread_is_collected_into_one_update(repo, bot, one_thread, monkeypatch):
+    user, _ = await add_user(repo)
+    await run(repo, bot, monkeypatch, *stories(*range(8)))
+    first = sent(bot)
+    assert len(first) == scheduler.THREAD_BUSY_STORIES
+    assert "reply_parameters" not in first[0]
+    assert [m["reply_parameters"].message_id for m in first[1:]] == [101, 102]
+
+    await run(repo, bot, monkeypatch)
+    assert len(sent(bot)) == 3, "the update isn't due yet"
+
+    await make_due(repo)
+    await run(repo, bot, monkeypatch)
+    [update] = sent(bot)[3:]
+    assert "The War" in update["text"] and "5 new stories" in update["text"]
+    assert "Story 3" in update["text"] and "Armenia" in update["text"]
+    assert update["reply_parameters"].message_id == 103
+
+    await run(repo, bot, monkeypatch)
+    assert len(sent(bot)) == 4, "an update is sent once"
+
+
+async def test_major_story_skips_the_queue(repo, bot, one_thread, monkeypatch):
+    await add_user(repo)
+    await run(repo, bot, monkeypatch, *stories(1, 2, 3, 4))
+    await run(repo, bot, monkeypatch, *stories(5, title="MAJOR"))
+    assert len(sent(bot)) == 4
+    assert "MAJOR 5" in sent(bot)[-1]["text"]
+    assert scheduler.place_story.await_args.args[1][0].major_events == []
+    await run(repo, bot, monkeypatch, *stories(6))
+    assert scheduler.place_story.await_args.args[1][0].major_events == ["MAJOR 5"]
+
+
+async def test_lone_queued_story_is_a_normal_notification(repo, bot, one_thread, monkeypatch):
+    await add_user(repo)
+    await run(repo, bot, monkeypatch, *stories(1, 2, 3, 4))
+    await make_due(repo)
+    await run(repo, bot, monkeypatch)
+    assert "Read article" in sent(bot)[-1]["text"] and "Story 4" in sent(bot)[-1]["text"]
+    scheduler.summarise_thread.assert_not_awaited()
+
+
+async def test_quiet_thread_sends_stories_at_once(repo, bot, one_thread, monkeypatch):
+    await add_user(repo)
+    await run(repo, bot, monkeypatch, *stories(1, 2, 3))
+    await repo._conn.execute("UPDATE sent_articles SET sent_at = datetime('now', '-4 hours')")
+    await run(repo, bot, monkeypatch, *stories(4))
+    assert len(sent(bot)) == 4
+
+
+async def test_update_lists_all_sources_of_a_story(repo, bot, one_thread, monkeypatch):
+    await add_user(repo)
+    await repo.update_scrape_time("APA")
+    await run(repo, bot, monkeypatch, *stories(1, 2, 3, 4, 5))
+    head = (await repo.get_recent_stories())[-1][0]
+    scheduler.find_same_story.return_value = head
+    await run(repo, bot, monkeypatch, scraped("https://e.com/6", source="APA"))
+    await make_due(repo)
+    await run(repo, bot, monkeypatch)
+    text = sent(bot)[-1]["text"]
+    assert "2 new stories" in text
+    assert "[BBC World](https://e.com/5) · [APA](https://e.com/6)" in text
+
+
+@pytest.mark.parametrize("error,still_queued", [(TimedOut(), 2), (Forbidden("blocked"), 0)])
+async def test_failed_update_is_kept_unless_blocked(
+    repo, bot, one_thread, monkeypatch, error, still_queued
+):
+    user, _ = await add_user(repo)
+    await run(repo, bot, monkeypatch, *stories(1, 2, 3, 4, 5))
+    await make_due(repo)
+    bot.send_message.side_effect = error
+    await run(repo, bot, monkeypatch)
+    queue = await repo._conn.execute_fetchall("SELECT * FROM thread_queue")
+    assert len(queue) == still_queued
+
+
+async def test_outage_while_placing_holds_the_article(repo, bot, llm, monkeypatch):
+    await add_user(repo)
+    scheduler.place_story.side_effect = LLMError("HTTP 402")
+    await run(repo, bot, monkeypatch, scraped())
+    bot.send_message.assert_not_awaited()
+    scheduler.place_story.side_effect = None
+    await run(repo, bot, monkeypatch)
+    assert bot.send_message.await_count == 1
+
+
+async def test_digest_shows_a_thread_once(repo, bot, one_thread, monkeypatch):
+    user, _ = await add_user(repo)
+    await repo.set_digest_mode(user.id, True, 0)
+    await run(repo, bot, monkeypatch, *stories(*range(8)))
+    bot.send_message.assert_not_awaited()
+    monkeypatch.setattr(
+        repo, "get_users_for_digest", AsyncMock(return_value=[await repo.get_user_by_id(user.id)])
+    )
+    await scheduler.send_digests(repo, bot)
+    [message] = sent(bot)
+    assert "The War* \\(8 stories\\)" in message["text"] and "and 3 more" in message["text"]
+    assert await repo.get_digest_queue(user.id) == []
+
+
+async def test_threads_are_deleted_with_their_articles(repo, bot, one_thread, monkeypatch):
+    await add_user(repo)
+    await run(repo, bot, monkeypatch, *stories(1, 2, 3, 4))
+    await repo._conn.execute("UPDATE articles SET created_at = datetime('now', '-31 days')")
+    await repo.delete_old_articles(30)
+    for table in ("articles", "threads", "thread_messages", "thread_queue"):
+        assert await repo._conn.execute_fetchall(f"SELECT * FROM {table}") == [], table

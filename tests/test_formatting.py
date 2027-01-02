@@ -2,11 +2,12 @@
 import re
 
 from newspulse.db.models import Article
-from newspulse.digest import DigestStory
+from newspulse.digest import DigestStory, DigestThread
 from newspulse.formatting import (
     DIGEST_TOP_STORIES,
     format_digest_chunks,
     format_notification,
+    format_thread_update,
 )
 
 
@@ -84,3 +85,26 @@ def _unclosed_entities(text: str) -> list[str]:
 def test_long_armenian_text_fits_in_one_message():
     msg = format_notification("Վերնագիր", "բառ " * 1500, "Hetq", "https://e.com", ["t"])
     assert len(msg) < 4096
+
+
+def thread(size=7, **kw):
+    stories = [story(i, f"Title_{i}", **kw) for i in range(size)]
+    return DigestThread("War (2027)", stories, "So. *x*")
+
+
+def test_thread_update():
+    msg = format_thread_update(thread())
+    assert msg.startswith("🧵 *War \\(2027\\)*\n_7 new stories_\n\nSo\\. \\*x\\*")
+    assert msg.count("• ") == 5 and "_and 2 more_" in msg
+    assert _unclosed_entities(msg) == []
+    assert "more" not in format_thread_update(thread(5))
+
+
+def test_thread_in_digest_counts_as_one_entry():
+    entries = [thread()] + [story(i) for i in range(DIGEST_TOP_STORIES)] + [thread()]
+    [(msg, count)] = format_digest_chunks(entries)
+    assert count == len(entries)
+    assert "*1\\. 🧵 War \\(2027\\)* \\(7 stories\\)" in msg
+    assert "• 🧵 War \\(2027\\) \\(7 stories\\) — [BBC World]" in msg
+    assert msg.count("So\\.") == 1, "only top entries get an overview"
+    assert _unclosed_entities(msg) == []

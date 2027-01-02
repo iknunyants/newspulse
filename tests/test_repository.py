@@ -468,9 +468,9 @@ async def test_stories_are_tracked_per_user(repo: Repository):
     await repo.mark_article_sent(second.id, topic.id)
     assert await repo.is_story_sent(first.id, user.id) is True
     assert await repo.is_story_sent(first.id, other.id) is False
-    assert await repo.is_story_queued(first.id, user.id) is False
+    assert await repo.is_story_queued(first.id, user.id, digest=True) is False
     await repo.queue_digest_article(user.id, second.id, topic.id)
-    assert await repo.is_story_queued(first.id, user.id) is True
+    assert await repo.is_story_queued(first.id, user.id, digest=True) is True
 
 
 async def test_removed_topic_stays_removed_on_start(repo: Repository):

@@ -14,6 +14,7 @@
 | A6 | Statistics Command | ✅ Done |
 | A7 | Quiet Hours | ☐ Pending |
 | A8 | Reactivate Topics on Return | ✅ Done |
+| A9 | Event Threads | ✅ Done |
 
 ### B. Backend / Pipeline
 
@@ -43,7 +44,7 @@
 | D1 | Unit Tests for Core Logic | ✅ Done |
 | D2 | Scheduler Pipeline Test | ✅ Done |
 
-**15 done, 5 pending, 1 dropped.**
+**16 done, 5 pending, 1 dropped.**
 
 ---
 
@@ -51,7 +52,7 @@
 
 - [x] **A1. Topic Pause/Resume** — `/pause_topic` and `/resume_topic` commands let users temporarily mute a topic without deleting it. Paused topics are excluded from the matching pipeline and shown with a ⏸ indicator in topic lists.
 
-- [x] **A2. Digest Mode** — Instead of real-time per-article notifications, users can opt into a daily digest delivered at a chosen hour. Articles are still matched every 15 minutes but queued and sent as one bundled message, reducing notification noise. Stories are grouped across sources and ranked by importance.
+- [x] **A2. Digest Mode** — Instead of real-time per-article notifications, users can opt into a daily digest delivered at a chosen hour. Articles are still matched every cycle but queued and sent as one bundled message, reducing notification noise. Stories are grouped across sources and ranked by importance.
 
 - [x] **A3. Article Feedback Buttons** — Each notification includes 👍/👎 inline buttons. Feedback is stored in an `article_feedback` table and can later be used to tune keyword lists or LLM prompts per user.
 
@@ -64,6 +65,8 @@
 - [ ] **A7. Quiet Hours** — Users set a "do not disturb" window (e.g., 11pm–8am). Notifications during that window are queued and delivered when it opens.
 
 - [x] **A8. Reactivate Topics on Return** — When a user who previously blocked the bot returns via `/start`, all their deactivated topics are automatically reactivated with a welcome-back message.
+
+- [x] **A9. Event Threads** — Stories about one ongoing event form a thread. When it gets busy, its stories arrive as one hourly update (overview and main headlines) instead of one message each; turning points are still sent at once. Digests show a thread as a single entry.
 
 ## B. Backend / Pipeline
 
@@ -89,7 +92,7 @@
 
 - [ ] **C2. Admin Health Command** — An admin-only `/health` command showing last scrape time per source, articles scraped in last cycle, and any recent errors. Useful for the bot operator.
 
-- [x] **C3. Source Failure Alerting** — The admin (`ADMIN_TELEGRAM_ID`) gets a Telegram message when a source returns nothing for 12 cycles in a row, the LLM keeps failing, a digest can't be delivered, or a scrape cycle crashes, and another when it recovers.
+- [x] **C3. Source Failure Alerting** — The admin (`ADMIN_TELEGRAM_ID`) gets a Telegram message when a source returns nothing for 3 hours, the LLM keeps failing, a digest can't be delivered, or a scrape cycle crashes, and another when it recovers.
 
 ## D. Testing
 

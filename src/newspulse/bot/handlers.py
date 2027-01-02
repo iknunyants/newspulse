@@ -42,7 +42,9 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
 
 WELCOME = (
     "👋 Welcome to *NewsPulse*\\!\n\n"
-    "I monitor news sources and send you articles matching your topics\\.\n\n"
+    "I monitor news sources and send you articles matching your topics\\. "
+    "When one event makes a lot of news, I collect it into one 🧵 thread with regular "
+    "updates\\.\n\n"
     "Use the buttons below or these commands:\n"
     "/add\\_topic \\<description\\> — Add a topic to monitor\n"
     "/list\\_topics — Show your active topics\n"
@@ -800,7 +802,8 @@ async def add_channel_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
             await repo.set_user_sources(user.id, sources)
         await update.message.reply_text(
             f"✅ Now monitoring *{_esc(existing.title)}* \\(@{_esc(username)}\\)\\.\n"
-            "Posts matching your topics will arrive within 15 minutes\\.",
+            "Posts matching your topics will arrive within "
+            f"{settings.scrape_interval_minutes} minutes\\.",
             parse_mode="MarkdownV2",
         )
         return ConversationHandler.END
@@ -829,7 +832,8 @@ async def add_channel_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     await update.message.reply_text(
         f"✅ Channel added: *{_esc(title)}* \\(@{_esc(username)}\\)\\.\n\n"
-        "Posts matching your topics will be monitored every 15 minutes\\.\n"
+        "Posts matching your topics will be monitored every "
+        f"{settings.scrape_interval_minutes} minutes\\.\n"
         "Use /list\\_channels to manage channels or toggle forward\\-all mode\\.",
         parse_mode="MarkdownV2",
     )

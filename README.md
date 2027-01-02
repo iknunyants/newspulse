@@ -69,10 +69,12 @@ sudo docker compose logs -f
 ## How it works
 
 1. Users add topics via `/add_topic`
-2. Every 15 minutes, the bot scrapes all configured news sources
+2. Every 5 minutes, the bot scrapes all configured news sources
 3. The LLM checks each new article against the topics of all users in one call
 4. Relevant articles are summarised and compared with the stories of the last 36 hours, so the same news from another source isn't sent twice
-5. Articles are sent to the user's Telegram chat, or collected for their daily digest, which shows the 10 most important stories with a summary and the rest as headlines
+5. Each new story is placed in a thread: one per ongoing event, such as a war or an election
+6. Articles are sent to the user's Telegram chat as replies within their thread. Once a thread gets busy (3 stories in 3 hours), further stories are collected into one update an hour, with an overview and the main headlines. Turning points are still sent at once
+7. In digest mode, articles are collected for a daily digest instead. It shows each busy thread as one entry, the 10 most important entries with a summary and the rest as headlines
 
 ## News sources
 

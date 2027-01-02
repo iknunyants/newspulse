@@ -7,7 +7,8 @@ class Settings(BaseSettings):
     telegram_bot_token: str
     openrouter_api_key: str
     database_path: Path = Path("data/newspulse.db")
-    scrape_interval_minutes: int = 15
+    scrape_interval_minutes: int = 5
+    thread_update_minutes: int = 60  # how long a busy thread collects stories
     log_level: str = "INFO"
     max_topics_per_user: int = 20
     llm_model: str = "google/gemini-3.1-flash-lite"

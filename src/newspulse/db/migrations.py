@@ -153,6 +153,32 @@ async def init_db(conn: aiosqlite.Connection) -> None:
         "  PRIMARY KEY (user_id, article_id)"
         ")"
     )
+    # Threads: ongoing events that stories belong to
+    await conn.execute(
+        "CREATE TABLE IF NOT EXISTS threads ("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  title TEXT NOT NULL,"
+        "  created_at TEXT NOT NULL DEFAULT (datetime('now'))"
+        ")"
+    )
+    # Stories waiting for the next update of a busy thread
+    await conn.execute(
+        "CREATE TABLE IF NOT EXISTS thread_queue ("
+        "  user_id INTEGER NOT NULL REFERENCES users(id),"
+        "  article_id INTEGER NOT NULL REFERENCES articles(id),"
+        "  queued_at TEXT NOT NULL DEFAULT (datetime('now')),"
+        "  PRIMARY KEY (user_id, article_id)"
+        ")"
+    )
+    # Last Telegram message of each thread per user; the next one replies to it
+    await conn.execute(
+        "CREATE TABLE IF NOT EXISTS thread_messages ("
+        "  user_id INTEGER NOT NULL REFERENCES users(id),"
+        "  thread_id INTEGER NOT NULL REFERENCES threads(id),"
+        "  message_id INTEGER NOT NULL,"
+        "  PRIMARY KEY (user_id, thread_id)"
+        ")"
+    )
     for col_sql in [
         "ALTER TABLE articles ADD COLUMN forwarded_from TEXT",
         "ALTER TABLE articles ADD COLUMN media_url TEXT",
@@ -162,6 +188,9 @@ async def init_db(conn: aiosqlite.Connection) -> None:
         # Articles reporting the same event share the id of the first one
         "ALTER TABLE articles ADD COLUMN story_id INTEGER",
         "ALTER TABLE articles ADD COLUMN event TEXT",
+        # The ongoing event the story belongs to, and whether it changed its course
+        "ALTER TABLE articles ADD COLUMN thread_id INTEGER",
+        "ALTER TABLE articles ADD COLUMN major INTEGER NOT NULL DEFAULT 0",
         # 1 = deactivated because the user blocked the bot (not removed by the user)
         "ALTER TABLE topics ADD COLUMN auto_deactivated INTEGER NOT NULL DEFAULT 0",
     ]:
@@ -174,4 +203,5 @@ async def init_db(conn: aiosqlite.Connection) -> None:
         "ON articles(content_hash, created_at)"
     )
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_story ON articles(story_id)")
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_thread ON articles(thread_id)")
     await conn.commit()

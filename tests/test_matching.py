@@ -4,9 +4,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 from newspulse import digest
-from newspulse.db.models import Article, Topic
+from newspulse.db.models import Article, Thread, Topic
 from newspulse.llm_client import LLMError
-from newspulse.matching import relevance, stories
+from newspulse.matching import relevance, stories, threads
 from newspulse.matching.relevance import RelevanceUnavailable
 
 
@@ -19,7 +19,7 @@ def answer(monkeypatch):
     """Sets what the LLM returns; the mock is returned to inspect the prompt."""
     def set_answer(value):
         fake = AsyncMock(side_effect=[value])
-        for module in (relevance, stories, digest):
+        for module in (relevance, stories, threads, digest):
             monkeypatch.setattr(module, "complete", fake)
         return fake
     return set_answer
@@ -119,3 +119,47 @@ async def test_rank_stories_never_loses_one(answer, reply, expected):
     answer(reply)
     ranked = await digest.rank_stories(digest.group_stories(queue()))
     assert [s.articles[0].id for s in ranked] == expected
+
+
+THREADS = [Thread(7, "War", ["It starts"]), Thread(8, "Election")]
+
+
+@pytest.mark.parametrize("reply,expected", [
+    ('{"thread": 2, "title": "", "major": true}', (8, "", True)),
+    ('{"thread": 0, "title": " Big  flood ", "major": false}', (None, "Big flood", False)),
+    ('{"thread": 9, "title": "Flood"}', (None, "Flood", False)),
+    ('{"thread": true, "title": "", "major": "yes"}', (None, "It rains.", False)),
+    ("sorry", (None, "It rains.", False)),
+    ("[]", (None, "It rains.", False)),
+])
+async def test_place_story(answer, reply, expected):
+    fake = answer(reply)
+    place = await threads.place_story("It rains.", THREADS)
+    assert (place.thread_id, place.title, place.major) == expected
+    assert "1. War\n   - major news so far: It starts\n2. Election" in fake.await_args.args[0]
+
+
+def test_only_threads_with_enough_stories_are_combined():
+    items = [
+        (article(i, f"T{i}", story_id=i, thread_id=thread), [Topic(1, 1, "Iran", True, "")])
+        for i, thread in enumerate([1, 2, 1, None, 1, 2, 3, 3, 3], 1)
+    ]
+    entries = digest.group_threads(digest.group_stories(items), {1: "War", 2: "Election"})
+    assert [[a.id for a in e.articles] for e in entries] == [
+        [1, 3, 5], [2], [4], [6], [7], [8], [9]  # thread 3 has no title any more
+    ]
+
+
+@pytest.mark.parametrize("reply,overview,order", [
+    ('{"overview": "New.", "top": [3, 3, 9]}', "New.", [4, 2, 1]),
+    ("sorry", "", [2, 1, 4]),
+    ('{"overview": "New.", "top": null}', "", [2, 1, 4]),
+    (LLMError("HTTP 402"), "", [2, 1, 4]),
+])
+async def test_summarise_thread_never_loses_a_story(answer, reply, overview, order):
+    fake = answer(reply)
+    thread = digest.DigestThread("War", digest.group_stories(queue()))
+    await digest.summarise_thread(thread, "Armenian")
+    assert thread.overview == overview
+    assert [s.articles[0].id for s in thread.stories] == order
+    assert "in Armenian" in fake.await_args.args[0]

@@ -10,17 +10,25 @@ from enum import Enum
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
-from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, ReplyParameters
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
 from newspulse.config import settings
 from newspulse.db.models import Article, Topic
 from newspulse.db.repository import Repository
-from newspulse.digest import group_stories, rank_stories
+from newspulse.digest import (
+    DigestThread,
+    group_stories,
+    group_threads,
+    rank_stories,
+    summarise_thread,
+)
 from newspulse.formatting import (
+    DIGEST_TOP_STORIES,
     escape_md,
     format_digest_chunks,
     format_notification,
+    format_thread_update,
     source_name,
 )
 from newspulse.health import HealthMonitor
@@ -31,6 +39,7 @@ from newspulse.matching.relevance import (
     topic_key,
 )
 from newspulse.matching.stories import describe_article, find_same_story
+from newspulse.matching.threads import place_story
 from newspulse.scrapers import SOURCE_LANGUAGES, get_all_source_names_with_channels
 from newspulse.scrapers.base import create_client
 from newspulse.scrapers.web import get_all_scrapers
@@ -45,10 +54,20 @@ MAX_NEWS_AGE = datetime.timedelta(hours=24)
 LONG_SCRAPE_GAP = datetime.timedelta(hours=6)
 
 
-# Cycles in a row without articles before a source counts as broken (3h at 15 min).
-# Single failures are common and usually fix themselves.
-SOURCE_ALERT_CYCLES = 12
-LLM_ALERT_CYCLES = 2
+# Once a user got this many stories of a thread within these hours, the thread counts as
+# busy: its further stories are collected into updates, except major ones.
+THREAD_BUSY_STORIES = 3
+THREAD_BUSY_HOURS = 3
+
+
+def _cycles(duration: datetime.timedelta) -> int:
+    return max(1, round(duration / datetime.timedelta(minutes=settings.scrape_interval_minutes)))
+
+
+# Cycles in a row without articles before a source counts as broken. Single failures
+# are common and usually fix themselves.
+SOURCE_ALERT_CYCLES = _cycles(datetime.timedelta(hours=3))
+LLM_ALERT_CYCLES = _cycles(datetime.timedelta(minutes=30))
 
 
 class SendResult(Enum):
@@ -58,40 +77,65 @@ class SendResult(Enum):
 
 
 async def _send(bot: Bot, telegram_id: int, text: str, **kwargs) -> SendResult:
-    """Send a MarkdownV2 message, waiting out rate limits."""
+    return (await _send_message(bot, telegram_id, text, **kwargs))[0]
+
+
+async def _send_message(
+    bot: Bot, telegram_id: int, text: str, reply_to: int | None = None, **kwargs
+) -> tuple[SendResult, int | None]:
+    """Send a MarkdownV2 message, waiting out rate limits. Also returns its Telegram ID."""
+    if reply_to is not None:
+        kwargs["reply_parameters"] = ReplyParameters(reply_to, allow_sending_without_reply=True)
     parse_mode: str | None = "MarkdownV2"
     for _ in range(4):
         try:
-            await bot.send_message(
+            message = await bot.send_message(
                 chat_id=telegram_id, text=text, parse_mode=parse_mode, **kwargs
             )
-            return SendResult.SENT
+            return SendResult.SENT, message.message_id
         except RetryAfter as e:
             wait = e.retry_after
             if isinstance(wait, datetime.timedelta):
                 wait = wait.total_seconds()
             if wait > 120:
                 logger.error("Rate limited for %ds sending to %d.", wait, telegram_id)
-                return SendResult.FAILED
+                return SendResult.FAILED, None
             await asyncio.sleep(wait + 1)
         except Forbidden:
             logger.warning("User %d blocked the bot.", telegram_id)
-            return SendResult.BLOCKED
+            return SendResult.BLOCKED, None
         except BadRequest as e:
             logger.error("Telegram rejected a message to %d: %s", telegram_id, e)
             if parse_mode is None:
                 # Retrying can't help; treat as done so it doesn't block the queue
-                return SendResult.SENT
+                return SendResult.SENT, None
             parse_mode = None
             text = re.sub(r"\\(.)", r"\1", text)
         except TelegramError as e:
             logger.error("Failed to send message to %d: %s", telegram_id, e)
-            return SendResult.FAILED
-    return SendResult.FAILED
+            return SendResult.FAILED, None
+    return SendResult.FAILED, None
+
+
+async def _send_in_thread(
+    repo: Repository, bot: Bot, user_id: int, telegram_id: int, thread_id: int | None,
+    text: str, **kwargs,
+) -> SendResult:
+    """Send a message as a reply to the last one the user got about the thread."""
+    if thread_id is None:
+        return await _send(bot, telegram_id, text, **kwargs)
+    previous = await repo.get_thread_message(user_id, thread_id)
+    result, message_id = await _send_message(
+        bot, telegram_id, text, reply_to=previous, **kwargs
+    )
+    if message_id is not None:
+        await repo.set_thread_message(user_id, thread_id, message_id)
+    return result
 
 
 async def _send_notification(
-    bot: Bot, telegram_id: int, topics: list[Topic], article: Article
+    repo: Repository, bot: Bot, user_id: int, telegram_id: int, topics: list[Topic],
+    article: Article,
 ) -> SendResult:
     """Send a single article notification."""
     text = format_notification(
@@ -106,8 +150,9 @@ async def _send_notification(
         InlineKeyboardButton("👍", callback_data=f"fb:1:{article.id}"),
         InlineKeyboardButton("👎", callback_data=f"fb:0:{article.id}"),
     ]])
-    return await _send(
-        bot, telegram_id, text, disable_web_page_preview=False, reply_markup=feedback_kb
+    return await _send_in_thread(
+        repo, bot, user_id, telegram_id, article.thread_id, text,
+        disable_web_page_preview=False, reply_markup=feedback_kb,
     )
 
 
@@ -173,15 +218,24 @@ async def _load_user_prefs(repo: Repository) -> dict[int, _UserPrefs]:
 
 
 async def _identify_story(repo: Repository, article: Article) -> None:
-    """Summarise the article and link it to an earlier story about the same event."""
+    """Summarise the article, link it to an earlier story with the same news, or else find
+    the thread (ongoing event) the new story belongs to."""
     event, summary = await describe_article(article)
     story_id = await find_same_story(event, await repo.get_recent_stories()) if event else None
     if summary and len(article.content) > 100:
         article.summary = summary
         await repo.update_article_summary(article.id, summary)
     article.event = event or article.title
+    if story_id:
+        article.thread_id, article.major = await repo.get_story_thread(story_id)
+    elif event:
+        place = await place_story(event, await repo.get_active_threads())
+        article.thread_id = place.thread_id or await repo.create_thread(place.title)
+        article.major = place.major
     article.story_id = story_id or article.id
-    await repo.set_article_story(article.id, article.story_id, article.event)
+    await repo.set_article_story(
+        article.id, article.story_id, article.event, article.thread_id, article.major
+    )
     if story_id:
         logger.info("Article %r repeats story %d.", article.title, story_id)
 
@@ -209,6 +263,13 @@ async def _match_article(
     return matches
 
 
+async def _is_thread_busy(repo: Repository, user_id: int, article: Article) -> bool:
+    if article.thread_id is None:
+        return False
+    count = await repo.count_thread_stories(user_id, article.thread_id, THREAD_BUSY_HOURS)
+    return count >= THREAD_BUSY_STORIES
+
+
 async def _deliver(
     repo: Repository,
     bot: Bot,
@@ -217,17 +278,29 @@ async def _deliver(
     prefs: _UserPrefs,
     topics: list[Topic],
 ) -> SendResult | None:
-    """Send the article or queue it for the digest. None = the user knows the story."""
-    if await repo.is_story_sent(article.story_id, user_id):
-        # A digest lists every source of a story, unless it was in an earlier digest
-        if not (prefs.digest and await repo.is_story_queued(article.story_id, user_id)):
-            return None
+    """Send the article, or queue it for the digest or the next update of a busy thread.
 
-    if not prefs.digest:
-        result = await _send_notification(bot, prefs.telegram_id, topics, article)
+    Returns None if the user knows the story.
+    """
+    if await repo.is_story_sent(article.story_id, user_id):
+        # Digests and updates list every source of a story, unless it was in an earlier one
+        if not await repo.is_story_queued(article.story_id, user_id, prefs.digest):
+            return None
+        queue = True
+    else:
+        queue = prefs.digest or (
+            not article.major and await _is_thread_busy(repo, user_id, article)
+        )
+
+    if not queue:
+        result = await _send_notification(
+            repo, bot, user_id, prefs.telegram_id, topics, article
+        )
         if result is not SendResult.SENT:
             return result
     async with repo.batch():
+        if queue and not prefs.digest:
+            await repo.queue_thread_article(user_id, article.id)
         for t in topics:
             if prefs.digest:
                 await repo.queue_digest_article(user_id, article.id, t.id)
@@ -318,7 +391,7 @@ async def _match_and_deliver(repo: Repository, bot: Bot, health: HealthMonitor) 
                     continue
                 if await repo.is_article_forward_sent(user_id, article.id):
                     continue
-                result = await _send_notification(bot, telegram_id, [], article)
+                result = await _send_notification(repo, bot, user_id, telegram_id, [], article)
                 if result is SendResult.SENT:
                     await repo.mark_article_forward_sent(user_id, article.id)
                 elif result is SendResult.BLOCKED:
@@ -339,6 +412,43 @@ async def _match_and_deliver(repo: Repository, bot: Bot, health: HealthMonitor) 
 
     if held:
         logger.warning("%d articles held back; will retry next cycle.", held)
+
+
+def _overview_language(languages_json: str) -> str:
+    return "English" if "en" in json.loads(languages_json) else "Armenian"
+
+
+async def _send_thread_updates(repo: Repository, bot: Bot) -> None:
+    """Send the collected stories of busy threads, one message per thread and user.
+
+    What can't be sent stays queued for the next cycle.
+    """
+    for user_id, thread_id in await repo.get_due_thread_updates(settings.thread_update_minutes):
+        user = await repo.get_user_by_id(user_id)
+        items = await repo.get_thread_queue(user_id, thread_id)
+        stories = group_stories(items)
+        if len(stories) == 1:
+            article, topics = items[0]
+            result = await _send_notification(
+                repo, bot, user_id, user.telegram_id, topics, article
+            )
+        else:
+            titles = await repo.get_thread_titles({thread_id})
+            thread = DigestThread(titles[thread_id], stories)
+            await summarise_thread(thread, _overview_language(user.languages_json))
+            result = await _send_in_thread(
+                repo, bot, user_id, user.telegram_id, thread_id,
+                format_thread_update(thread), disable_web_page_preview=True,
+            )
+        logger.info(
+            "Update of thread %d for user %d with %d stories: %s.",
+            thread_id, user_id, len(stories), result.value,
+        )
+        if result is SendResult.SENT:
+            await repo.remove_from_thread_queue(user_id, [a.id for a, _ in items])
+        elif result is SendResult.BLOCKED:
+            await repo.deactivate_all_topics(user_id)
+            await repo.clear_thread_queue(user_id)
 
 
 async def scrape_and_notify(
@@ -429,6 +539,7 @@ async def _run_scrape_cycle(repo: Repository, bot: Bot, health: HealthMonitor) -
 
     # 3. Match and deliver, including articles held back by earlier failures
     await _match_and_deliver(repo, bot, health)
+    await _send_thread_updates(repo, bot)
 
     # 4. Clean up old articles (older than 30 days)
     deleted = await repo.delete_old_articles(days=30)
@@ -455,7 +566,13 @@ async def send_digests(
 
         # Remove each message's stories as soon as it is delivered, so a failure
         # halfway doesn't resend everything the next day.
-        stories = await rank_stories(group_stories(items))
+        titles = await repo.get_thread_titles(
+            {a.thread_id for a, _ in items if a.thread_id is not None}
+        )
+        stories = await rank_stories(group_threads(group_stories(items), titles))
+        for entry in stories[:DIGEST_TOP_STORIES]:
+            if isinstance(entry, DigestThread):
+                await summarise_thread(entry, _overview_language(user.languages_json))
         sent = 0
         for text, count in format_digest_chunks(stories):
             result = await _send(bot, user.telegram_id, text, disable_web_page_preview=True)

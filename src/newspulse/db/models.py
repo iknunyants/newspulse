@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -39,6 +39,17 @@ class Article:
     # Articles reporting the same event share a story_id: the id of the first one
     story_id: int | None = None
     event: str | None = None  # what happened, as one English sentence
+    thread_id: int | None = None  # the ongoing event the story belongs to
+    major: bool = False  # the story changed the course of its thread
+
+
+@dataclass
+class Thread:
+    """An ongoing event, such as a war or an election, with all stories about it."""
+
+    id: int
+    title: str
+    major_events: list[str] = field(default_factory=list)  # latest ones, oldest first
 
 
 @dataclass

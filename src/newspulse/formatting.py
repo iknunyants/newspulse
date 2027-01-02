@@ -5,10 +5,12 @@ import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from newspulse.digest import DigestStory
+    from newspulse.digest import DigestEntry, DigestStory, DigestThread
 
 # Stories shown with a summary in a digest; the others are listed as headlines
 DIGEST_TOP_STORIES = 10
+# Stories listed under the overview of a thread
+THREAD_HEADLINES = 5
 
 _MD_SPECIAL = r"\_*[]()~`>#+-=|{}.!"
 
@@ -92,28 +94,65 @@ def _source_links(story: DigestStory, limit: int = 5) -> str:
     )
 
 
+def _thread_body(thread: DigestThread) -> str:
+    """The overview of a thread and its first headlines."""
+    headlines = [
+        f"• {escape_md(_truncate(s.articles[0].title, 200))} — {_source_links(s, limit=3)}"
+        for s in thread.stories[:THREAD_HEADLINES]
+    ]
+    more = len(thread.stories) - len(headlines)
+    if more:
+        headlines.append(f"_and {more} more_")
+    overview = escape_md(_truncate(thread.overview, 1000))
+    return "\n\n".join(part for part in (overview, "\n".join(headlines)) if part)
+
+
+def format_thread_update(thread: DigestThread) -> str:
+    """Build a MarkdownV2 message with the news of one thread since its last message."""
+    topics = escape_md(_truncate(", ".join(thread.topic_texts), 300))
+    return (
+        f"🧵 *{escape_md(thread.title)}*\n_{len(thread.stories)} new stories_\n\n"
+        f"{_thread_body(thread)}\n\n🏷 _{topics}_"
+    )
+
+
+def _digest_entry(number: int, entry: DigestEntry) -> str:
+    topics = f"🏷 _{escape_md(_truncate(', '.join(entry.topic_texts), 300))}_"
+    if hasattr(entry, "stories"):
+        title = f"*{number}\\. 🧵 {escape_md(entry.title)}* \\({len(entry.stories)} stories\\)"
+        return f"{title}\n{_thread_body(entry)}\n{topics}"
+    article = entry.articles[0]
+    title = f"*{number}\\. {escape_md(_truncate(article.title, 300))}*"
+    summary = escape_md(extract_summary(article.summary or article.content))
+    return "\n".join(line for line in (title, summary, topics, _source_links(entry)) if line)
+
+
+def _digest_headline(entry: DigestEntry) -> str:
+    if hasattr(entry, "stories"):
+        return (
+            f"🧵 {escape_md(entry.title)} \\({len(entry.stories)} stories\\) — "
+            f"{_source_links(entry.stories[0])}"
+        )
+    return f"{escape_md(_truncate(entry.articles[0].title, 300))} — {_source_links(entry)}"
+
+
 def format_digest_chunks(
-    stories: list[DigestStory], max_len: int = 4096
+    stories: list[DigestEntry], max_len: int = 4096
 ) -> list[tuple[str, int]]:
     """Build MarkdownV2 digest messages split to stay under Telegram's character limit.
 
-    The first DIGEST_TOP_STORIES stories get a summary, the rest one line each.
-    Returns (message, number of stories in it) pairs.
+    The first DIGEST_TOP_STORIES entries get a summary, the rest one line each.
+    Returns (message, number of entries in it) pairs.
     """
     parts: list[tuple[str, int]] = []
     current = "📰 *Your Daily Digest*"
     count = 0
 
     for i, story in enumerate(stories):
-        article = story.articles[0]
-        title = escape_md(_truncate(article.title, 300))
         if i < DIGEST_TOP_STORIES:
-            summary = escape_md(extract_summary(article.summary or article.content))
-            topics = escape_md(_truncate(", ".join(story.topic_texts), 300))
-            lines = [f"*{i + 1}\\. {title}*", summary, f"🏷 _{topics}_", _source_links(story)]
-            entry = "\n\n" + "\n".join(line for line in lines if line)
+            entry = "\n\n" + _digest_entry(i + 1, story)
         else:
-            entry = f"\n• {title} — {_source_links(story)}"
+            entry = f"\n• {_digest_headline(story)}"
             if i == DIGEST_TOP_STORIES:
                 entry = "\n\n*Also today*" + entry
         if count and len(current) + len(entry) > max_len:

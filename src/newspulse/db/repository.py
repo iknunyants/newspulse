@@ -7,7 +7,7 @@ from typing import AsyncIterator
 import aiosqlite
 
 from newspulse.db.migrations import init_db
-from newspulse.db.models import Article, TelegramChannel, Topic, User
+from newspulse.db.models import Article, TelegramChannel, Thread, Topic, User
 
 
 class Repository:
@@ -281,7 +281,7 @@ class Repository:
 
     _ARTICLE_COLS = (
         "id, url_hash, source, title, url, summary, published_at, created_at, content,"
-        " forwarded_from, media_url, content_hash, story_id, event"
+        " forwarded_from, media_url, content_hash, story_id, event, thread_id, major"
     )
 
     async def upsert_article(
@@ -379,10 +379,17 @@ class Repository:
 
     # --- Stories (articles reporting the same event) ---
 
-    async def set_article_story(self, article_id: int, story_id: int, event: str) -> None:
+    async def set_article_story(
+        self,
+        article_id: int,
+        story_id: int,
+        event: str,
+        thread_id: int | None = None,
+        major: bool = False,
+    ) -> None:
         await self._conn.execute(
-            "UPDATE articles SET story_id = ?, event = ? WHERE id = ?",
-            (story_id, event, article_id),
+            "UPDATE articles SET story_id = ?, event = ?, thread_id = ?, major = ? WHERE id = ?",
+            (story_id, event, thread_id, int(major), article_id),
         )
         await self._commit()
 
@@ -405,14 +412,130 @@ class Repository:
         ) as cur:
             return await cur.fetchone() is not None
 
-    async def is_story_queued(self, story_id: int, user_id: int) -> bool:
-        """Whether the user's next digest already contains the story."""
+    async def is_story_queued(self, story_id: int, user_id: int, digest: bool) -> bool:
+        """Whether the user's next digest (or else thread update) will contain the story."""
+        table = "digest_queue" if digest else "thread_queue"
         async with self._conn.execute(
-            "SELECT 1 FROM digest_queue q JOIN articles a ON a.id = q.article_id "
+            f"SELECT 1 FROM {table} q JOIN articles a ON a.id = q.article_id "
             "WHERE a.story_id = ? AND q.user_id = ? LIMIT 1",
             (story_id, user_id),
         ) as cur:
             return await cur.fetchone() is not None
+
+    # --- Threads (ongoing events that stories belong to) ---
+
+    async def create_thread(self, title: str) -> int:
+        cur = await self._conn.execute("INSERT INTO threads (title) VALUES (?)", (title,))
+        await self._commit()
+        return cur.lastrowid
+
+    async def get_active_threads(
+        self, hours: int = 72, limit: int = 60, max_major: int = 5
+    ) -> list[Thread]:
+        """Threads with news in the last hours, latest first, with their last major events."""
+        async with self._conn.execute(
+            "SELECT t.id, t.title FROM threads t JOIN articles a ON a.thread_id = t.id "
+            "WHERE a.created_at >= datetime('now', ? || ' hours') "
+            "GROUP BY t.id ORDER BY MAX(a.id) DESC LIMIT ?",
+            (f"-{hours}", limit),
+        ) as cur:
+            threads = {r["id"]: Thread(r["id"], r["title"]) for r in await cur.fetchall()}
+        async with self._conn.execute(
+            "SELECT thread_id, event FROM articles "
+            "WHERE major = 1 AND story_id = id AND thread_id IS NOT NULL ORDER BY id"
+        ) as cur:
+            for r in await cur.fetchall():
+                if r["thread_id"] in threads:
+                    threads[r["thread_id"]].major_events.append(r["event"])
+        for thread in threads.values():
+            thread.major_events = thread.major_events[-max_major:]
+        return list(threads.values())
+
+    async def get_story_thread(self, story_id: int) -> tuple[int | None, bool]:
+        """(thread_id, major) of a story, from its first article."""
+        async with self._conn.execute(
+            "SELECT thread_id, major FROM articles WHERE id = ?", (story_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        return (row["thread_id"], bool(row["major"])) if row else (None, False)
+
+    async def get_thread_titles(self, thread_ids: set[int]) -> dict[int, str]:
+        marks = ",".join("?" * len(thread_ids))
+        async with self._conn.execute(
+            f"SELECT id, title FROM threads WHERE id IN ({marks})", list(thread_ids)
+        ) as cur:
+            return {r["id"]: r["title"] for r in await cur.fetchall()}
+
+    async def count_thread_stories(self, user_id: int, thread_id: int, hours: int) -> int:
+        """Stories of the thread the user got (or has queued) in the last hours."""
+        async with self._conn.execute(
+            "SELECT COUNT(DISTINCT a.story_id) FROM sent_articles s "
+            "JOIN topics t ON t.id = s.topic_id JOIN articles a ON a.id = s.article_id "
+            "WHERE t.user_id = ? AND a.thread_id = ? "
+            "AND s.sent_at >= datetime('now', ? || ' hours')",
+            (user_id, thread_id, f"-{hours}"),
+        ) as cur:
+            return (await cur.fetchone())[0]
+
+    async def get_thread_message(self, user_id: int, thread_id: int) -> int | None:
+        """Telegram ID of the last message the user got about the thread."""
+        async with self._conn.execute(
+            "SELECT message_id FROM thread_messages WHERE user_id = ? AND thread_id = ?",
+            (user_id, thread_id),
+        ) as cur:
+            row = await cur.fetchone()
+        return row["message_id"] if row else None
+
+    async def set_thread_message(self, user_id: int, thread_id: int, message_id: int) -> None:
+        await self._conn.execute(
+            "INSERT OR REPLACE INTO thread_messages (user_id, thread_id, message_id) "
+            "VALUES (?, ?, ?)",
+            (user_id, thread_id, message_id),
+        )
+        await self._commit()
+
+    async def queue_thread_article(self, user_id: int, article_id: int) -> None:
+        """Keep an article for the next update of its thread."""
+        await self._conn.execute(
+            "INSERT OR IGNORE INTO thread_queue (user_id, article_id) VALUES (?, ?)",
+            (user_id, article_id),
+        )
+        await self._commit()
+
+    async def get_due_thread_updates(self, wait_minutes: int) -> list[tuple[int, int]]:
+        """(user_id, thread_id) pairs whose oldest queued article has waited long enough."""
+        async with self._conn.execute(
+            "SELECT q.user_id, a.thread_id FROM thread_queue q "
+            "JOIN articles a ON a.id = q.article_id GROUP BY q.user_id, a.thread_id "
+            "HAVING MIN(q.queued_at) <= datetime('now', ? || ' minutes')",
+            (f"-{wait_minutes}",),
+        ) as cur:
+            return [(r["user_id"], r["thread_id"]) for r in await cur.fetchall()]
+
+    async def get_thread_queue(
+        self, user_id: int, thread_id: int
+    ) -> list[tuple[Article, list[Topic]]]:
+        """Articles waiting for the thread's next update, with the topics they match."""
+        async with self._conn.execute(
+            f"SELECT {self._QUEUE_COLS} FROM thread_queue q "
+            "JOIN articles a ON a.id = q.article_id "
+            "JOIN sent_articles s ON s.article_id = a.id "
+            "JOIN topics t ON t.id = s.topic_id AND t.user_id = q.user_id "
+            "WHERE q.user_id = ? AND a.thread_id = ? ORDER BY a.id, t.id",
+            (user_id, thread_id),
+        ) as cur:
+            return self._group_queue(await cur.fetchall())
+
+    async def remove_from_thread_queue(self, user_id: int, article_ids: list[int]) -> None:
+        await self._conn.executemany(
+            "DELETE FROM thread_queue WHERE user_id = ? AND article_id = ?",
+            [(user_id, a) for a in article_ids],
+        )
+        await self._commit()
+
+    async def clear_thread_queue(self, user_id: int) -> None:
+        await self._conn.execute("DELETE FROM thread_queue WHERE user_id = ?", (user_id,))
+        await self._commit()
 
     # --- Scrape log ---
 
@@ -527,24 +650,30 @@ class Repository:
         )
         await self._commit()
 
+    _QUEUE_COLS = (
+        "a.id, a.url_hash, a.source, a.title, a.url, a.summary, a.published_at, a.created_at,"
+        " a.content, a.forwarded_from, a.story_id, a.event, a.thread_id,"
+        " t.id as t_id, t.user_id as t_user_id, t.topic_text, t.active,"
+        " t.created_at as t_created, t.paused"
+    )
+
     async def get_digest_queue(
         self, user_id: int
     ) -> list[tuple[Article, list[Topic]]]:
         """Return pending digest items grouped by article for a user."""
         async with self._conn.execute(
-            "SELECT a.id, a.url_hash, a.source, a.title, a.url, a.summary, "
-            "  a.published_at, a.created_at, a.content, a.story_id, a.event, "
-            "  t.id as t_id, t.user_id as t_user_id, t.topic_text, "
-            "  t.active, t.created_at as t_created, t.paused "
-            "FROM digest_queue dq "
+            f"SELECT {self._QUEUE_COLS} FROM digest_queue dq "
             "JOIN articles a ON a.id = dq.article_id "
             "JOIN topics t ON t.id = dq.topic_id "
             "WHERE dq.user_id = ? "
             "ORDER BY a.id, t.id",
             (user_id,),
         ) as cur:
-            rows = await cur.fetchall()
+            return self._group_queue(await cur.fetchall())
 
+    @staticmethod
+    def _group_queue(rows) -> list[tuple[Article, list[Topic]]]:
+        """Combine rows with the _QUEUE_COLS of one article and one topic each."""
         grouped: dict[int, tuple[Article, list[Topic]]] = {}
         for r in rows:
             art_id = r["id"]
@@ -554,7 +683,8 @@ class Repository:
                         id=r["id"], url_hash=r["url_hash"], source=r["source"],
                         title=r["title"], url=r["url"], summary=r["summary"],
                         published_at=r["published_at"], created_at=r["created_at"],
-                        content=r["content"], story_id=r["story_id"], event=r["event"],
+                        content=r["content"], forwarded_from=r["forwarded_from"],
+                        story_id=r["story_id"], event=r["event"], thread_id=r["thread_id"],
                     ),
                     [],
                 )
@@ -725,7 +855,9 @@ class Repository:
         """
         old_clause = "SELECT id FROM articles WHERE created_at < datetime('now', ? || ' days')"
         # Delete child rows referencing old articles before deleting articles (FK constraints)
-        for child_table in ("digest_queue", "article_feedback", "sent_articles", "forward_sent"):
+        for child_table in (
+            "digest_queue", "thread_queue", "article_feedback", "sent_articles", "forward_sent"
+        ):
             await self._conn.execute(
                 f"DELETE FROM {child_table} WHERE article_id IN ({old_clause})",
                 (f"-{days}",),
@@ -735,5 +867,9 @@ class Repository:
             "WHERE created_at < datetime('now', ? || ' days')",
             (f"-{days}",),
         )
+        # Threads go with their last article
+        in_use = "SELECT thread_id FROM articles WHERE thread_id IS NOT NULL"
+        await self._conn.execute(f"DELETE FROM thread_messages WHERE thread_id NOT IN ({in_use})")
+        await self._conn.execute(f"DELETE FROM threads WHERE id NOT IN ({in_use})")
         await self._commit()
         return result.rowcount
