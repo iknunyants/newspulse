@@ -36,6 +36,17 @@ def no_admin(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_comparison(monkeypatch):
+    """Tests must not ask the real decision models."""
+    import datetime
+
+    from newspulse.matching import comparison
+    monkeypatch.setattr(
+        comparison, "UNTIL", datetime.datetime(2000, 1, 1, tzinfo=datetime.timezone.utc)
+    )
+
+
+@pytest.fixture(autouse=True)
 def languages_already_asked(request, monkeypatch):
     """Most tests are about news, not about the one-time question for existing users."""
     if "asks_languages" not in request.keywords:

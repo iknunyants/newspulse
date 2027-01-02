@@ -62,7 +62,7 @@ def take_usage() -> dict[tuple[str, str], Usage]:
     return taken
 
 
-def _count_usage(purpose: str, model: str, used: dict) -> None:
+def count_usage(purpose: str, model: str, used: dict) -> None:
     total = _usage.setdefault((purpose, model), Usage())
     total.calls += 1
     total.prompt_tokens += used.get("prompt_tokens") or 0
@@ -205,7 +205,7 @@ async def _request(client: httpx.AsyncClient, payload: dict, purpose: str) -> st
                 account=error.get("code") in _ACCOUNT_STATUSES,
             )
         answer = data["choices"][0]["message"].get("content") or ""
-        _count_usage(purpose, payload["model"], data.get("usage") or {})
+        count_usage(purpose, payload["model"], data.get("usage") or {})
         return answer
     except (ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
         raise LLMError(f"malformed response: {response.text[:300]!r}") from e

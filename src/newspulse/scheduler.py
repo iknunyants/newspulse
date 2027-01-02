@@ -40,6 +40,7 @@ from newspulse.formatting import (
 )
 from newspulse.health import HealthMonitor
 from newspulse.llm_client import LLMError, remaining_credit, take_usage
+from newspulse.matching import comparison
 from newspulse.matching.relevance import (
     RelevanceUnavailable,
     find_relevant_topics,
@@ -344,9 +345,9 @@ class _Analysis:
 
 async def _analyse_article(article: Article, users: dict[int, _UserPrefs]) -> _Analysis:
     """Raises RelevanceUnavailable if the LLM gives no answer."""
-    relevant = await find_relevant_topics(
-        article, [t for prefs in users.values() for t in prefs.topics]
-    )
+    all_topics = [t for prefs in users.values() for t in prefs.topics]
+    relevant = await find_relevant_topics(article, all_topics)
+    comparison.remember(article, all_topics, relevant)
     matches = {
         user_id: topics
         for user_id, prefs in users.items()
@@ -657,6 +658,7 @@ async def scrape_and_notify(
         logger.exception("Scrape cycle failed")
         health.fail("News check", f"{type(e).__name__}: {e}"[:300])
     await _send_alerts(bot, health)
+    await comparison.compare()
     await save_llm_usage(repo)
 
 
