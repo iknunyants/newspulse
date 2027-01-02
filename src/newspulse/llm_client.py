@@ -2,6 +2,8 @@
 import asyncio
 import json
 import logging
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,8 +16,12 @@ logger = logging.getLogger(__name__)
 _API = "https://openrouter.ai/api/v1"
 _URL = f"{_API}/chat/completions"
 _TIMEOUT = 60.0
-_ATTEMPTS = 4
+_ATTEMPTS = 2  # per model
 _RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
+_ACCOUNT_STATUSES = {401, 402}  # bad key or no credit: another model wouldn't help
+# Models may think before they answer, and that counts towards the limit of a call
+_THINKING_TOKENS = 3000
+_ALPHABETS = {"ARMENIAN", "CYRILLIC", "LATIN"}
 
 
 # For prompts that retell news. Without it, models "correct" what changed after their training:
@@ -30,9 +36,10 @@ TRUST_THE_TEXT = (
 class LLMError(Exception):
     """The API gave no completion (network, quota, billing or provider failure)."""
 
-    def __init__(self, message: str, retryable: bool = False) -> None:
+    def __init__(self, message: str, retryable: bool = False, account: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.account = account  # the key or the credit is the problem, not the model
 
 
 @dataclass
@@ -89,27 +96,67 @@ async def complete(
 ) -> str:
     """Send one prompt and return the answer text (may be empty).
 
-    The purpose is the name under which the cost is counted. Temporary failures are retried
-    with backoff. Raises LLMError if there is no answer.
+    The purpose is the name under which the cost is counted. Temporary failures are retried.
+    If the model still fails, or its answer is empty or has letters that don't belong there,
+    the fallback model is asked. Raises LLMError if there is no answer.
     """
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": temperature,
+        "reasoning": {"effort": "low"},
     }
     if max_tokens is not None:
-        payload["max_tokens"] = max_tokens
+        payload["max_tokens"] = max_tokens + _THINKING_TOKENS
 
+    fallback = settings.llm_model_fallback
     async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-        for attempt in range(1, _ATTEMPTS + 1):
-            try:
-                return await _request(client, payload, purpose)
-            except LLMError as e:
-                if not e.retryable or attempt == _ATTEMPTS:
-                    raise
-                logger.warning("LLM call failed (attempt %d/%d): %s", attempt, _ATTEMPTS, e)
-                await asyncio.sleep(2 ** (attempt - 1))
+        if model == fallback:
+            return await _ask(client, payload, purpose)
+        try:
+            answer = await _ask(client, payload, purpose)
+            problem = "empty answer" if not answer.strip() else _stray_word(answer, prompt)
+            if not problem:
+                return answer
+        except LLMError as e:
+            if e.account:
+                raise
+            problem = str(e)
+        logger.warning("%s failed (%s: %s), asking %s.", model, purpose, problem, fallback)
+        return await _ask(client, payload | {"model": fallback}, purpose)
+
+
+async def _ask(client: httpx.AsyncClient, payload: dict, purpose: str) -> str:
+    """Ask one model, and once more after a temporary failure."""
+    for attempt in range(1, _ATTEMPTS + 1):
+        try:
+            return await _request(client, payload, purpose)
+        except LLMError as e:
+            if not e.retryable or attempt == _ATTEMPTS:
+                raise
+            logger.warning("LLM call failed (attempt %d/%d): %s", attempt, _ATTEMPTS, e)
+            await asyncio.sleep(2 * attempt)
     raise AssertionError("unreachable")
+
+
+def _alphabets(text: str) -> set[str]:
+    return {unicodedata.name(c, "?").split()[0] for c in text}
+
+
+def _stray_word(answer: str, prompt: str) -> str:
+    """A word with letters that don't belong there, or "".
+
+    Mistral sometimes puts an Arabic letter in an Armenian word. Words that the prompt has
+    too are fine, and so are alphabets that it uses.
+    """
+    words = re.findall(r"[^\W\d_]+", answer)
+    for word in dict.fromkeys(w for w in words if not w.isascii()):
+        alphabets = _alphabets(word)
+        if len(alphabets) == 1 and alphabets <= _ALPHABETS or word in prompt:
+            continue
+        if len(alphabets) > 1 or not alphabets <= _alphabets(prompt):
+            return word
+    return ""
 
 
 def parse_json(text: str) -> Any:
@@ -137,6 +184,7 @@ async def _request(client: httpx.AsyncClient, payload: dict, purpose: str) -> st
         raise LLMError(
             f"HTTP {response.status_code}: {response.text[:300]}",
             retryable=response.status_code in _RETRY_STATUSES,
+            account=response.status_code in _ACCOUNT_STATUSES,
         )
 
     try:
@@ -144,7 +192,11 @@ async def _request(client: httpx.AsyncClient, payload: dict, purpose: str) -> st
         # A provider failure can arrive with HTTP 200 and an error in the body
         error = data.get("error") or data["choices"][0].get("error")
         if error:
-            raise LLMError(f"provider error: {error}", error.get("code") in _RETRY_STATUSES)
+            raise LLMError(
+                f"provider error: {error}",
+                retryable=error.get("code") in _RETRY_STATUSES,
+                account=error.get("code") in _ACCOUNT_STATUSES,
+            )
         answer = data["choices"][0]["message"].get("content") or ""
         _count_usage(purpose, payload["model"], data.get("usage") or {})
         return answer
