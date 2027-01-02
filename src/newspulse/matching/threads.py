@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from newspulse.config import settings
 from newspulse.db.models import Thread
-from newspulse.llm_client import complete, parse_json
+from newspulse.llm_client import LLMError, complete, parse_json
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +15,10 @@ class Placement:
     thread_id: int | None  # None = the story starts a new thread
     title: str  # title for a new thread
     major: bool  # important enough to interrupt a reader who already follows the event
+
+# Numbers of stories at which a thread's name is checked again: the first story often
+# tells only a side of the event
+RENAME_AT = frozenset(3 * 2**i for i in range(10))
 
 
 def _describe(number: int, thread: Thread) -> str:
@@ -65,3 +69,30 @@ async def place_story(event: str, threads: list[Thread]) -> Placement:
     if type(number) is int and 1 <= number <= len(threads):
         return Placement(threads[number - 1].id, "", major)
     return Placement(None, title or event[:100], major)
+
+
+async def improve_title(title: str, events: list[str]) -> str:
+    """A name for the thread that fits all its stories. Keeps the title if in doubt."""
+    listed = "\n".join(f"- {event}" for event in events)
+    prompt = (
+        f"A news thread is called \"{title}\". These are its stories so far, oldest first:\n"
+        f"{listed}\n\n"
+        "Is the name wrong for the thread as a whole? It is wrong only if it names something "
+        "else than the main event: a single incident, place, statement or side effect, or "
+        "fewer sides than take part. It is right if a reader would understand from it what "
+        "these stories are about, even if you would word it differently.\n\n"
+        "Return ONLY a JSON object with these keys:\n"
+        '"wrong": true or false.\n'
+        '"name": if wrong, a better name in English, up to 7 words, plain and neutral, like '
+        '"US and Israeli war with Iran" or "Armenian parliamentary election"; otherwise "".'
+    )
+    try:
+        text = await complete(
+            prompt, model=settings.llm_model_stories, temperature=0, max_tokens=256
+        )
+        answer = parse_json(text)
+        name = " ".join(str(answer["name"] or "").split()) if answer["wrong"] is True else ""
+    except (LLMError, json.JSONDecodeError, KeyError, TypeError) as e:
+        logger.error("Could not check the name of thread %r: %s", title, e)
+        return title
+    return name if 0 < len(name) <= 80 else title

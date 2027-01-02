@@ -39,7 +39,7 @@ from newspulse.matching.relevance import (
     topic_key,
 )
 from newspulse.matching.stories import describe_article, find_same_story
-from newspulse.matching.threads import place_story
+from newspulse.matching.threads import RENAME_AT, improve_title, place_story
 from newspulse.scrapers import SOURCE_LANGUAGES, get_all_source_names_with_channels
 from newspulse.scrapers.base import create_client
 from newspulse.scrapers.web import get_all_scrapers
@@ -238,6 +238,20 @@ async def _identify_story(repo: Repository, article: Article) -> None:
     )
     if story_id:
         logger.info("Article %r repeats story %d.", article.title, story_id)
+    elif article.thread_id:
+        await _check_thread_title(repo, article.thread_id)
+
+
+async def _check_thread_title(repo: Repository, thread_id: int) -> None:
+    """Rename a growing thread if its name, taken from the first story, no longer fits."""
+    count, events = await repo.get_thread_events(thread_id)
+    if count not in RENAME_AT:
+        return
+    title = (await repo.get_thread_titles({thread_id}))[thread_id]
+    new_title = await improve_title(title, events)
+    if new_title != title:
+        logger.info("Thread %d renamed from %r to %r.", thread_id, title, new_title)
+        await repo.rename_thread(thread_id, new_title)
 
 
 async def _match_article(

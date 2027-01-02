@@ -163,3 +163,16 @@ async def test_summarise_thread_never_loses_a_story(answer, reply, overview, ord
     assert thread.overview == overview
     assert [s.articles[0].id for s in thread.stories] == order
     assert "in Armenian" in fake.await_args.args[0]
+
+
+@pytest.mark.parametrize("reply,expected", [
+    ('{"wrong": true, "name": " Big  war"}', "Big war"),
+    ('{"wrong": false, "name": "Big war"}', "Strike"),
+    ('{"wrong": true, "name": ""}', "Strike"),
+    ("Big war", "Strike"),
+    (LLMError("HTTP 402"), "Strike"),
+])
+async def test_improve_title(answer, reply, expected):
+    fake = answer(reply)
+    assert await threads.improve_title("Strike", ["A strike.", "A war."]) == expected
+    assert "- A strike.\n- A war." in fake.await_args.args[0]

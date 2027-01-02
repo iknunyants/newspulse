@@ -55,6 +55,7 @@ def llm(monkeypatch):
         scheduler, "place_story", AsyncMock(return_value=Placement(None, "Thread", False))
     )
     monkeypatch.setattr(scheduler, "summarise_thread", AsyncMock())
+    monkeypatch.setattr(scheduler, "improve_title", AsyncMock(side_effect=lambda title, _: title))
     monkeypatch.setattr(scheduler, "rank_stories", AsyncMock(side_effect=lambda s: s))
     return check
 
@@ -458,3 +459,13 @@ async def test_threads_are_deleted_with_their_articles(repo, bot, one_thread, mo
     await repo.delete_old_articles(30)
     for table in ("articles", "threads", "thread_messages", "thread_queue"):
         assert await repo._conn.execute_fetchall(f"SELECT * FROM {table}") == [], table
+
+
+async def test_growing_thread_gets_a_fitting_name(repo, bot, one_thread, monkeypatch):
+    await add_user(repo)
+    scheduler.improve_title.side_effect = lambda title, events: f"Name for {len(events)}"
+    names = []
+    for n in range(1, 8):
+        await run(repo, bot, monkeypatch, *stories(n))
+        names.append((await repo.get_active_threads())[0].title)
+    assert names == ["The War"] * 2 + ["Name for 3"] * 3 + ["Name for 6"] * 2

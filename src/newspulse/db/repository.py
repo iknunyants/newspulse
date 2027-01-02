@@ -451,6 +451,21 @@ class Repository:
             thread.major_events = thread.major_events[-max_major:]
         return list(threads.values())
 
+    async def get_thread_events(self, thread_id: int, limit: int = 40) -> tuple[int, list[str]]:
+        """Number of stories in the thread and the latest ones, oldest first."""
+        async with self._conn.execute(
+            "SELECT event FROM articles WHERE thread_id = ? AND story_id = id ORDER BY id",
+            (thread_id,),
+        ) as cur:
+            events = [r["event"] for r in await cur.fetchall()]
+        return len(events), events[-limit:]
+
+    async def rename_thread(self, thread_id: int, title: str) -> None:
+        await self._conn.execute(
+            "UPDATE threads SET title = ? WHERE id = ?", (title, thread_id)
+        )
+        await self._commit()
+
     async def get_story_thread(self, story_id: int) -> tuple[int | None, bool]:
         """(thread_id, major) of a story, from its first article."""
         async with self._conn.execute(
