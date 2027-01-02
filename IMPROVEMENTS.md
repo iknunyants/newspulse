@@ -31,6 +31,9 @@
 | B6 | Add Database Indexes | ✅ Done |
 | B7 | Batch DB Commits | ✅ Done |
 | B8 | Keyword Refresh | ✗ Dropped |
+| B9 | Parallel Article Analysis | ✅ Done |
+| B10 | Summaries in the Reader's Language | ✅ Done |
+| B11 | Full Text for BBC and Al Jazeera | ✅ Done |
 
 ### C. Observability & Reliability
 
@@ -39,6 +42,7 @@
 | C1 | Structured Logging with Metrics | ☐ Pending |
 | C2 | Admin Health Command | ☐ Pending |
 | C3 | Source Failure Alerting | ✅ Done |
+| C4 | LLM Cost Tracking | ✅ Done |
 
 ### D. Testing
 
@@ -47,7 +51,7 @@
 | D1 | Unit Tests for Core Logic | ✅ Done |
 | D2 | Scheduler Pipeline Test | ✅ Done |
 
-**19 done, 5 pending, 1 dropped.**
+**23 done, 5 pending, 1 dropped.**
 
 ---
 
@@ -95,6 +99,12 @@
 
 - [~] **B8. Keyword Refresh** — ~~Dropped.~~ Regenerating keywords with the same model and same topic text produces essentially identical output (model has a fixed training cutoff, no access to recent events). This would waste LLM API calls with no benefit.
 
+- [x] **B9. Parallel Article Analysis** — The LLM checks and summarises 5 articles at a time; only comparing them with each other stays in order. A batch of 10 takes about 21 instead of 45 seconds, and a backlog after an outage clears about twice as fast.
+
+- [x] **B10. Summaries in the Reader's Language** — Headline and summary are written in the languages of an article's readers in one call, instead of summarising in Armenian and translating that.
+
+- [x] **B11. Full Text for BBC and Al Jazeera** — Their feeds have one sentence per article. The bot now reads the article page, so relevance checks and summaries have the facts.
+
 ## C. Observability & Reliability
 
 - [ ] **C1. Structured Logging with Metrics** — Add counters for articles scraped per source, keyword matches, LLM calls, notifications sent, and errors. Log as structured JSON for easy aggregation.
@@ -102,6 +112,8 @@
 - [ ] **C2. Admin Health Command** — An admin-only `/health` command showing last scrape time per source, articles scraped in last cycle, and any recent errors. Useful for the bot operator.
 
 - [x] **C3. Source Failure Alerting** — The admin (`ADMIN_TELEGRAM_ID`) gets a Telegram message when a source returns nothing for 3 hours, the LLM keeps failing, a digest can't be delivered, or a scrape cycle crashes, and another when it recovers.
+
+- [x] **C4. LLM Cost Tracking** — Costs per day and pipeline step are stored in the `llm_usage` table and logged every cycle. The admin is warned about 5 days before the OpenRouter credit runs out.
 
 ## D. Testing
 

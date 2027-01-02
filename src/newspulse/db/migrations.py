@@ -214,6 +214,19 @@ async def init_db(conn: aiosqlite.Connection) -> None:
         "  PRIMARY KEY (text, language)"
         ")"
     )
+    # What LLM calls cost (dollars), per UTC day and step of the pipeline
+    await conn.execute(
+        "CREATE TABLE IF NOT EXISTS llm_usage ("
+        "  day TEXT NOT NULL DEFAULT (date('now')),"
+        "  purpose TEXT NOT NULL,"
+        "  model TEXT NOT NULL,"
+        "  calls INTEGER NOT NULL,"
+        "  prompt_tokens INTEGER NOT NULL,"
+        "  completion_tokens INTEGER NOT NULL,"
+        "  cost REAL NOT NULL,"
+        "  PRIMARY KEY (day, purpose, model)"
+        ")"
+    )
     for col_sql in [
         "ALTER TABLE articles ADD COLUMN forwarded_from TEXT",
         "ALTER TABLE articles ADD COLUMN media_url TEXT",

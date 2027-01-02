@@ -4,11 +4,14 @@ import logging
 import math
 import re
 from collections import Counter
+from collections.abc import Collection
+from dataclasses import dataclass, field
 
 from newspulse.config import settings
 from newspulse.db.models import Article
 from newspulse.llm_client import complete, parse_json
 from newspulse.matching.relevance import article_prompt
+from newspulse.translation import ENGLISH_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -21,28 +24,59 @@ _STOPWORDS = frozenset(
 )
 
 
-async def describe_article(article: Article) -> tuple[str, str]:
-    """Return (event, summary) for an article.
+@dataclass
+class Description:
+    # The news in one English sentence, so that articles in any language can be compared
+    event: str = ""
+    # In the article's language, or in the first one of the translations if no reader
+    # needs the original
+    summary: str = ""
+    translations: dict[str, tuple[str, str]] = field(default_factory=dict)  # (title, summary)
 
-    The event is one English sentence whatever the article's language, so articles in
-    different languages can be compared. The summary is in the article's language.
-    Both are empty if the answer is unusable; raises LLMError if there is no answer.
+
+async def describe_article(
+    article: Article, translate_to: Collection[str] = (), original: bool = True
+) -> Description:
+    """Summarise an article for its readers.
+
+    translate_to are the languages of readers who can't read the original; original tells
+    whether others can. Writing in their languages right away saves translating later.
+    The description is empty if the answer is unusable; raises LLMError if there is none.
     """
+    keys = [
+        '"event": the news in one short English sentence with the key names, places and numbers.'
+    ]
+    original = original or not translate_to
+    if original:
+        keys.append(
+            '"summary": a concise 2-3 sentence summary in the same language as the article.'
+        )
+    for code in translate_to:
+        language = ENGLISH_NAMES[code]
+        keys += [
+            f'"title_{code}": the article title translated into {language}, as a {language} news '
+            "agency would write it. Keep every fact, number, emoji and attribution, and add "
+            "nothing.",
+            f'"summary_{code}": a concise 2-3 sentence summary in {language}.',
+        ]
     prompt = (
         f"{article_prompt(article)}\n\n"
-        "Return ONLY a JSON object with these keys:\n"
-        '"event": the news in one short English sentence with the key names, places and '
-        "numbers.\n"
-        '"summary": a concise 2-3 sentence summary in the same language as the article.'
+        "Return ONLY a JSON object with these keys:\n" + "\n".join(keys)
     )
-    text = await complete(prompt, model=settings.llm_model, temperature=0, max_tokens=1024)
+    text = await complete(
+        prompt, purpose="description", model=settings.llm_model, temperature=0, max_tokens=1024
+    )
     try:
-        answer = parse_json(text)
-        event, summary = answer["event"], answer["summary"]
-    except (json.JSONDecodeError, KeyError, TypeError):
+        answer = {k: " ".join(str(v or "").split()) for k, v in parse_json(text).items()}
+        event, summary = answer["event"], answer["summary"] if original else ""
+        translations = {c: (answer[f"title_{c}"], answer[f"summary_{c}"]) for c in translate_to}
+    except (json.JSONDecodeError, KeyError, AttributeError):
         logger.error("Unexpected description of %r: %r", article.title, text[:200])
-        return "", ""
-    return " ".join(str(event).split())[:300], str(summary or "").strip()
+        return Description()
+    translations = {c: texts for c, texts in translations.items() if all(texts)}
+    if not original and translations:
+        summary = next(iter(translations.values()))[1]
+    return Description(event[:300], summary, translations)
 
 
 def _words(event: str) -> set[str]:
@@ -87,7 +121,8 @@ async def find_same_story(event: str, stories: list[tuple[int, str]]) -> int | N
         "Return ONLY the number of the story with the same news, or 0 if there is none."
     )
     text = await complete(
-        prompt, model=settings.llm_model_stories, temperature=0, max_tokens=512
+        prompt, purpose="same story", model=settings.llm_model_stories, temperature=0,
+        max_tokens=512,
     )
     match = re.fullmatch(r"\D*(\d+)\D*", text)
     if not match or int(match[1]) > len(candidates):

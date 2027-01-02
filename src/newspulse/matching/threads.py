@@ -58,7 +58,9 @@ async def place_story(event: str, threads: list[Thread]) -> Placement:
         "explosions in a war that is already going on, and for anything the thread's major "
         "news so far already tells."
     )
-    text = await complete(prompt, model=settings.llm_model_stories, temperature=0, max_tokens=512)
+    text = await complete(
+        prompt, purpose="thread", model=settings.llm_model_stories, temperature=0, max_tokens=512
+    )
     try:
         answer = parse_json(text)
         number, major = answer["thread"], answer.get("major") is True
@@ -88,7 +90,8 @@ async def improve_title(title: str, events: list[str]) -> str:
     )
     try:
         text = await complete(
-            prompt, model=settings.llm_model_stories, temperature=0, max_tokens=256
+            prompt, purpose="thread name", model=settings.llm_model_stories, temperature=0,
+            max_tokens=256,
         )
         answer = parse_json(text)
         name = " ".join(str(answer["name"] or "").split()) if answer["wrong"] is True else ""

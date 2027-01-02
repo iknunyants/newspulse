@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from newspulse import llm_client
-from newspulse.llm_client import LLMError, complete
+from newspulse.llm_client import LLMError, Usage, complete, remaining_credit, take_usage
 
 OK = httpx.Response(200, json={"choices": [{"message": {"content": "hi"}}]})
 
@@ -34,7 +34,7 @@ def api(monkeypatch):
 
 
 async def ask():
-    return await complete("q", model="google/x", temperature=0.1, max_tokens=5)
+    return await complete("q", purpose="test", model="google/x", temperature=0.1, max_tokens=5)
 
 
 async def test_request_and_answer(api):
@@ -88,3 +88,33 @@ async def test_permanent_failure_is_not_retried(api, failure):
 async def test_empty_content_is_empty_string(api):
     api[0].append(httpx.Response(200, json={"choices": [{"message": {"content": None}}]}))
     assert await ask() == ""
+
+
+async def test_usage_is_counted_once(api):
+    take_usage()
+    used = {"prompt_tokens": 100, "completion_tokens": 10, "cost": 0.5}
+    answer = {"choices": [{"message": {"content": "hi"}}], "usage": used}
+    api[0].extend([httpx.Response(503), *[httpx.Response(200, json=answer) for _ in range(2)], OK])
+    for _ in range(3):
+        await ask()
+    assert take_usage() == {("test", "google/x"): Usage(3, 200, 20, 1.0)}
+    assert take_usage() == {}
+
+
+@pytest.mark.parametrize("limit,expected", [(None, 7.0), (2.5, 2.5), (9, 7.0)])
+async def test_remaining_credit_is_the_lower_limit(api, limit, expected):
+    api[0].extend([
+        httpx.Response(200, json={"data": {"limit_remaining": limit}}),
+        httpx.Response(200, json={"data": {"total_credits": 10, "total_usage": 3}}),
+    ])
+    assert await remaining_credit() == expected
+    assert [r.url.path for r in api[1]] == ["/api/v1/key", "/api/v1/credits"]
+
+
+@pytest.mark.parametrize("failure", [
+    httpx.Response(401), httpx.Response(200, json={}), httpx.ConnectError("no network"),
+])
+async def test_unknown_credit_raises(api, failure):
+    api[0].append(failure)
+    with pytest.raises(LLMError):
+        await remaining_credit()

@@ -6,6 +6,7 @@ from newspulse.digest import DigestStory, DigestThread
 from newspulse.formatting import (
     DIGEST_TOP_STORIES,
     add_sources,
+    extract_summary,
     format_digest_chunks,
     format_notification,
     format_story_page,
@@ -21,6 +22,11 @@ def story(i=1, title="Title", summary="Summary.", sources=("BBC World",), topics
         ],
         list(topics),
     )
+
+
+def test_initials_do_not_end_a_sentence():
+    text = "Iran accused the U.S. of an attack. J. Smith denied it. More follows."
+    assert extract_summary(text) == "Iran accused the U.S. of an attack. J. Smith denied it."
 
 
 def test_digest_story_has_all_sources_and_topics():

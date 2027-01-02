@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from newspulse.scrapers.base import create_client
+from newspulse.scrapers.rss import RssScraper
 from newspulse.scrapers.telegram import _title
 from newspulse.scrapers.web import LurerScraper
 
@@ -79,3 +80,32 @@ async def test_only_azatutyun_is_limited_to_tls12():
 ])
 def test_telegram_title_skips_short_lead_ins(content, title):
     assert _title(content) == title
+
+
+async def test_teasers_get_the_text_of_their_page():
+    item = (
+        "<item><title>{0}</title><link>https://e.com/{0}</link>"
+        "<description>Teaser &amp;#039;{0}&amp;#039;.</description></item>"
+    )
+    feed = '<rss version="2.0"><channel>{}</channel></rss>'.format(
+        "".join(item.format(n) for n in ("article", "video", "gone", "old"))
+    )
+    pages = {
+        "/rss": feed,
+        "/article": '<main>Menu<div class="wysiwyg"><p>One\n two.</p><p>Three.</p></div></main>',
+        "/video": f"<article>{'Another article. ' * 20}</article>",
+    }
+
+    def handler(request):
+        text = pages.get(request.url.path)
+        return httpx.Response(200 if text else 404, text=text or "")
+
+    async def known(urls):
+        return {"https://e.com/old"}
+
+    scraper = RssScraper([("Al Jazeera", "https://e.com/rss")], known)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        contents = [a.content for a in await scraper.scrape(client)]
+    assert contents == [
+        "Teaser 'article'.\nOne two. Three.", "Teaser 'video'.", "Teaser 'gone'.", "Teaser 'old'.",
+    ]

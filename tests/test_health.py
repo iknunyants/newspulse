@@ -7,6 +7,7 @@ import pytest
 from newspulse import scheduler
 from newspulse.db.repository import Repository
 from newspulse.health import HealthMonitor
+from newspulse.llm_client import LLMError, Usage
 from newspulse.matching.relevance import RelevanceUnavailable
 from newspulse.scrapers.base import ScrapedArticle
 
@@ -111,3 +112,42 @@ async def test_without_admin_nothing_is_sent(env, monkeypatch):
     monkeypatch.setattr(scheduler, "get_all_scrapers", AsyncMock(side_effect=OSError("x")))
     await scheduler.scrape_and_notify(repo, bot, HealthMonitor())
     bot.send_message.assert_not_awaited()
+
+
+async def test_low_credit_is_reported_once_with_the_costs(env, monkeypatch):
+    repo, bot, _ = env
+    health = HealthMonitor()
+    credit = AsyncMock(return_value=2.1)
+    monkeypatch.setattr(scheduler, "remaining_credit", credit)
+    await repo.add_llm_usage({("relevance", "x"): Usage(1, 1, 1, 0.1)})
+    for _ in range(2):  # added up
+        await repo.add_llm_usage({("thread", "x"): Usage(1, 1, 1, 0.15)})
+    await scheduler.check_llm_credit(repo, health)
+    await scheduler.scrape_and_notify(repo, bot, health)
+    assert alerts(bot) == [], "enough for five days"
+
+    credit.return_value = 1.2
+    for _ in range(3):
+        await scheduler.check_llm_credit(repo, health)
+        await scheduler.scrape_and_notify(repo, bot, health)
+    [text] = alerts(bot)
+    assert "1\\.20 left, enough for about 3 days" in text
+    assert text.index("thread: $0\\.30") < text.index("relevance: $0\\.10")
+
+    credit.side_effect = LLMError("down")  # unknown isn't good news
+    await scheduler.check_llm_credit(repo, health)
+    credit.side_effect = None
+    credit.return_value = 20
+    await scheduler.check_llm_credit(repo, health)
+    await scheduler.scrape_and_notify(repo, bot, health)
+    assert len(alerts(bot)) == 2 and "fine again" in alerts(bot)[1]
+
+
+async def test_daily_costs_are_averaged_over_the_days_with_data(env):
+    repo, *_ = env
+    for day, cost in ((0, 1.0), (1, 2.0), (3, 3.0), (30, 99.0)):
+        await repo._conn.execute(
+            "INSERT INTO llm_usage VALUES (date('now', ?), 'x', 'm', 1, 1, 1, ?)",
+            (f"-{day} days", cost),
+        )
+    assert await repo.get_daily_llm_costs() == {"x": 1.5}

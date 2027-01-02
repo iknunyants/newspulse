@@ -115,7 +115,8 @@ async def summarise_thread(thread: DigestThread, language: str) -> None:
     try:
         answer = parse_json(
             await complete(
-                prompt, model=settings.llm_model_stories, temperature=0, max_tokens=1500
+                prompt, purpose="overview", model=settings.llm_model_stories, temperature=0,
+                max_tokens=1500,
             )
         )
         overview = " ".join(str(answer["overview"] or "").split())
@@ -165,6 +166,7 @@ async def rank_stories(stories: list[DigestEntry]) -> list[DigestEntry]:
         answer = parse_json(
             await complete(
                 prompt,
+                purpose="digest ranking",
                 model=settings.llm_model_stories,
                 temperature=0,
                 max_tokens=1024 + 8 * len(stories),

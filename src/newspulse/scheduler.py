@@ -31,6 +31,7 @@ from newspulse.formatting import (
     THREAD_HEADLINES,
     add_sources,
     escape_md,
+    extract_summary,
     format_digest_chunks,
     format_notification,
     format_thread_update,
@@ -38,18 +39,23 @@ from newspulse.formatting import (
     source_name,
 )
 from newspulse.health import HealthMonitor
-from newspulse.llm_client import LLMError
+from newspulse.llm_client import LLMError, remaining_credit, take_usage
 from newspulse.matching.relevance import (
     RelevanceUnavailable,
     find_relevant_topics,
     topic_key,
 )
-from newspulse.matching.stories import describe_article, find_same_story
+from newspulse.matching.stories import Description, describe_article, find_same_story
 from newspulse.matching.threads import RENAME_AT, improve_title, place_story
 from newspulse.scrapers import follows_source, get_all_source_names_with_channels
 from newspulse.scrapers.base import create_client
 from newspulse.scrapers.web import get_all_scrapers
-from newspulse.translation import ENGLISH_NAMES, translate_articles, translate_titles
+from newspulse.translation import (
+    ENGLISH_NAMES,
+    translate_articles,
+    translate_titles,
+    translation_target,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +81,16 @@ def _cycles(duration: datetime.timedelta) -> int:
 # are common and usually fix themselves.
 SOURCE_ALERT_CYCLES = _cycles(datetime.timedelta(hours=3))
 LLM_ALERT_CYCLES = _cycles(datetime.timedelta(minutes=30))
+
+# The admin is warned when the LLM credit lasts for fewer days than this, or is below this
+# many dollars
+LOW_CREDIT_DAYS = 5
+LOW_CREDIT = 1.0
+
+# Articles the LLM reads at the same time
+ANALYSES_AT_ONCE = 5
+# Shorter texts are shown as they are, without a summary
+MIN_SUMMARISED_CHARS = 100
 
 
 class SendResult(Enum):
@@ -243,6 +259,7 @@ class _UserPrefs:
     languages: list[str]
     sources: set[str] | None
     digest: bool
+    spoken: list[str]
     topics: list[Topic] = field(default_factory=list)
 
     def allows(self, article: Article) -> bool:
@@ -261,21 +278,33 @@ async def _load_user_prefs(repo: Repository) -> dict[int, _UserPrefs]:
                 languages=json.loads(user.languages_json),
                 sources=set(json.loads(user.sources_json)) if user.sources_json else None,
                 digest=user.digest_mode,
+                spoken=user.spoken,
             )
         users[topic.user_id].topics.append(topic)
     return users
 
 
-async def _identify_story(repo: Repository, article: Article) -> None:
-    """Summarise the article, link it to an earlier story with the same news, or else find
-    the thread (ongoing event) the new story belongs to."""
-    event, summary = await describe_article(article)
+async def _store_description(
+    repo: Repository, article: Article, description: Description
+) -> None:
+    """Store the summary, and the translations where translate_articles() finds them."""
+    summary = description.summary if len(article.content) > MIN_SUMMARISED_CHARS else ""
+    for language, (title, translated) in description.translations.items():
+        texts = {article.title: title}
+        if summary and translated != summary:
+            texts[extract_summary(summary)] = translated
+        await repo.save_translations(texts, language)
+    if summary:
+        article.summary = summary
+        await repo.update_article_summary(article.id, summary)
+
+
+async def _identify_story(repo: Repository, article: Article, event: str) -> None:
+    """Link the article to an earlier story with the same news, or else find the thread
+    (ongoing event) the new story belongs to."""
     story_id = await repo.find_repost_story(article, settings.telegram_dedup_window_minutes)
     if event and not story_id:
         story_id = await find_same_story(event, await repo.get_recent_stories())
-    if summary and len(article.content) > 100:
-        article.summary = summary
-        await repo.update_article_summary(article.id, summary)
     article.event = event or article.title
     if story_id:
         article.thread_id, article.major = await repo.get_story_thread(story_id)
@@ -305,13 +334,16 @@ async def _check_thread_title(repo: Repository, thread_id: int) -> None:
         await repo.rename_thread(thread_id, new_title)
 
 
-async def _match_article(
-    repo: Repository, article: Article, users: dict[int, _UserPrefs]
-) -> dict[int, list[Topic]]:
-    """Return the relevant topics of each user the article should go to.
+@dataclass
+class _Analysis:
+    """What the LLM says about an article without comparing it with others."""
 
-    Raises RelevanceUnavailable if the LLM gives no answer.
-    """
+    matches: dict[int, list[Topic]]  # the relevant topics of each user it should go to
+    description: Description | None = None  # only if it is needed
+
+
+async def _analyse_article(article: Article, users: dict[int, _UserPrefs]) -> _Analysis:
+    """Raises RelevanceUnavailable if the LLM gives no answer."""
     relevant = await find_relevant_topics(
         article, [t for prefs in users.values() for t in prefs.topics]
     )
@@ -320,12 +352,66 @@ async def _match_article(
         for user_id, prefs in users.items()
         if (topics := [t for t in prefs.topics if topic_key(t) in relevant])
     }
-    if matches and article.story_id is None:
-        try:
-            await _identify_story(repo, article)
-        except LLMError as e:
-            raise RelevanceUnavailable(str(e), outage=True) from e
-    return matches
+    if not matches or article.story_id is not None:
+        return _Analysis(matches)
+    targets = {translation_target(article.title, users[user_id].spoken) for user_id in matches}
+    try:
+        description = await describe_article(
+            article,
+            translate_to=sorted(t for t in targets if t),
+            # Channel posts can also go to users who get everything from the channel
+            original=None in targets or article.source.startswith("tg:"),
+        )
+    except LLMError as e:
+        raise RelevanceUnavailable(str(e), outage=True) from e
+    return _Analysis(matches, description)
+
+
+class _Analyser:
+    """Analyses several articles at the same time.
+
+    Once the API fails, no further calls are made.
+    """
+
+    def __init__(self) -> None:
+        self._slots = asyncio.Semaphore(ANALYSES_AT_ONCE)
+        self.outage = ""  # the error, if the API failed
+
+    def check(self) -> None:
+        if self.outage:
+            raise RelevanceUnavailable(self.outage, outage=True)
+
+    async def analyse(self, article: Article, users: dict[int, _UserPrefs]) -> _Analysis:
+        async with self._slots:
+            self.check()
+            try:
+                return await _analyse_article(article, users)
+            except RelevanceUnavailable as e:
+                if e.outage:
+                    self.outage = self.outage or str(e)
+                raise
+
+
+async def _get_waiting_users(
+    repo: Repository, article: Article, users: dict[int, _UserPrefs]
+) -> tuple[dict[int, _UserPrefs], set[int]]:
+    """Users the article may interest, and those who already got it through a topic."""
+    waiting: dict[int, _UserPrefs] = {}
+    delivered: set[int] = set()
+    # Near-empty posts (emoji-only) aren't worth an LLM call
+    if article.source.startswith("tg:") and len(f"{article.title} {article.summary}") < 30:
+        return waiting, delivered
+    for user_id, prefs in users.items():
+        if not prefs.allows(article):
+            continue
+        # Already handled in an earlier cycle, via topics or forward-all
+        if await repo.is_article_forward_sent(user_id, article.id):
+            continue
+        if await repo.is_article_sent(article.id, user_id):
+            delivered.add(user_id)
+        else:
+            waiting[user_id] = prefs
+    return waiting, delivered
 
 
 async def _should_wait(repo: Repository, user_id: int, article: Article) -> bool:
@@ -378,52 +464,69 @@ async def _match_and_deliver(repo: Repository, bot: Bot, health: HealthMonitor) 
     An article stays pending (and is retried next cycle, for up to 24h) until every
     user has been handled. If the relevance check is unavailable, articles are held
     back rather than sent unfiltered.
+
+    The LLM reads several articles at once, but they are compared with each other and
+    delivered one by one, oldest first, so that the first report of a story comes first.
     """
     articles = await repo.get_articles_to_match()
     if not articles:
         return
     users = await _load_user_prefs(repo)
+    analyser = _Analyser()
+    pending = []
+    try:
+        for article in articles:
+            waiting, delivered = await _get_waiting_users(repo, article, users)
+            task = asyncio.create_task(analyser.analyse(article, waiting)) if waiting else None
+            pending.append((article, task, delivered))
+        await _deliver_in_order(repo, bot, health, users, analyser, pending)
+    finally:
+        tasks = [task for _, task, _ in pending if task]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _deliver_in_order(
+    repo: Repository,
+    bot: Bot,
+    health: HealthMonitor,
+    users: dict[int, _UserPrefs],
+    analyser: _Analyser,
+    pending: list[tuple[Article, asyncio.Task[_Analysis] | None, set[int]]],
+) -> None:
+    """Deliver articles, given with their analysis and the users who already got them."""
     blocked: set[int] = set()
-    llm_down = False
     llm_error = ""
     llm_answered = False
     held = 0
 
-    for article in articles:
+    for article, task, delivered in pending:
         done = True
-        delivered: set[int] = set()
         is_post = article.source.startswith("tg:")
 
-        waiting: dict[int, _UserPrefs] = {}  # users this article may interest
-        for user_id, prefs in users.items():
-            if user_id in blocked or not prefs.allows(article):
-                continue
-            # Near-empty posts (emoji-only) aren't worth an LLM call
-            if is_post and len(f"{article.title} {article.summary}") < 30:
-                continue
-            # Already handled in an earlier cycle, via topics or forward-all
-            if await repo.is_article_forward_sent(user_id, article.id):
-                continue
-            if await repo.is_article_sent(article.id, user_id):
-                delivered.add(user_id)
-                continue
-            waiting[user_id] = prefs
-
         matches: dict[int, list[Topic]] = {}
-        if waiting and llm_down:
-            done = False
-        elif waiting:
+        if task:
             try:
-                matches = await _match_article(repo, article, waiting)
+                analysis = await task
+                if analysis.description:
+                    analyser.check()
+                    await _store_description(repo, article, analysis.description)
+                    await _identify_story(repo, article, analysis.description.event)
+                matches = analysis.matches
                 llm_answered = True
-            except RelevanceUnavailable as e:
-                logger.error("Relevance check unavailable, holding articles back: %s", e)
-                llm_down = e.outage
+            except (RelevanceUnavailable, LLMError) as e:
+                if isinstance(e, LLMError):
+                    analyser.outage = str(e)
+                if str(e)[:300] != llm_error:  # an outage affects many articles
+                    logger.error("Relevance check unavailable, holding articles back: %s", e)
                 llm_error = str(e)[:300]
                 done = False
 
         for user_id, topics in matches.items():
-            result = await _deliver(repo, bot, article, user_id, waiting[user_id], topics)
+            if user_id in blocked:
+                continue
+            result = await _deliver(repo, bot, article, user_id, users[user_id], topics)
             logger.info(
                 "Article %r for user %d: %s (%s).",
                 article.title, user_id, result.value, ", ".join(t.topic_text for t in topics),
@@ -459,7 +562,7 @@ async def _match_and_deliver(repo: Repository, bot: Bot, health: HealthMonitor) 
             held += 1
 
     # Odd answers for single articles don't count as long as others work
-    if llm_down or (llm_error and not llm_answered):
+    if analyser.outage or (llm_error and not llm_answered):
         health.fail("Relevance check (LLM)", llm_error, threshold=LLM_ALERT_CYCLES)
     elif llm_answered:
         health.ok("Relevance check (LLM)")
@@ -554,6 +657,50 @@ async def scrape_and_notify(
         logger.exception("Scrape cycle failed")
         health.fail("News check", f"{type(e).__name__}: {e}"[:300])
     await _send_alerts(bot, health)
+    await save_llm_usage(repo)
+
+
+async def save_llm_usage(repo: Repository) -> None:
+    """Store what the LLM calls since the last time cost, by step."""
+    used = take_usage()
+    if not used:
+        return
+    await repo.add_llm_usage(used)
+    logger.info(
+        "LLM: $%.4f (%s).",
+        sum(u.cost for u in used.values()),
+        ", ".join(f"{purpose} {u.calls}x ${u.cost:.4f}" for (purpose, _), u in used.items()),
+    )
+
+
+async def check_llm_credit(repo: Repository, health: HealthMonitor) -> None:
+    """Warn the admin some days before the LLM credit is used up and news would stop.
+
+    The alert goes out with the next news check.
+    """
+    try:
+        left = await remaining_credit()
+    except LLMError as e:
+        logger.warning("Could not check the LLM credit: %s", e)
+        return
+    costs = await repo.get_daily_llm_costs()
+    daily = sum(costs.values())
+    if left > max(LOW_CREDIT, LOW_CREDIT_DAYS * daily):
+        health.ok("LLM credit")
+        return
+    left = max(0.0, left)
+    lasts = ""
+    if daily:
+        lasts = ", enough for " + (
+            f"about {left / daily:.0f} days" if left >= 1.5 * daily else "a day at most"
+        )
+    steps = "\n".join(f"• {purpose}: ${cost:.2f}" for purpose, cost in costs.items())
+    health.warn(
+        "LLM credit",
+        f"${left:.2f} left{lasts}. Without credit no news is sent.\n"
+        "Top up at openrouter.ai/settings/credits and check the limit of the key.\n\n"
+        f"Cost per day: ${daily:.2f}\n{steps}",
+    )
 
 
 async def _run_scrape_cycle(repo: Repository, bot: Bot, health: HealthMonitor) -> None:
@@ -712,6 +859,14 @@ def setup_scheduler(repo: Repository, bot: Bot, interval_minutes: int) -> AsyncI
         trigger=CronTrigger(minute=0),
         args=[repo, bot, health],
         id="digest_job",
+        replace_existing=True,
+        misfire_grace_time=300,
+    )
+    scheduler.add_job(
+        check_llm_credit,
+        trigger=CronTrigger(minute=30),
+        args=[repo, health],
+        id="credit_job",
         replace_existing=True,
         misfire_grace_time=300,
     )

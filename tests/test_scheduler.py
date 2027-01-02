@@ -1,4 +1,5 @@
 """Tests for the scrape -> store -> match -> deliver pipeline with fake LLM and Telegram."""
+import asyncio
 import datetime
 import itertools
 from pathlib import Path
@@ -13,6 +14,7 @@ from newspulse.db.repository import Repository
 from newspulse.llm_client import LLMError
 from newspulse.matching import relevance
 from newspulse.matching.relevance import RelevanceUnavailable
+from newspulse.matching.stories import Description
 from newspulse.matching.threads import Placement
 from newspulse.scrapers.base import ScrapedArticle
 from newspulse.scrapers.rss import RssScraper
@@ -49,7 +51,7 @@ def llm(monkeypatch):
     """
     check = AsyncMock(side_effect=all_topics)
     monkeypatch.setattr(scheduler, "find_relevant_topics", check)
-    monkeypatch.setattr(scheduler, "describe_article", AsyncMock(return_value=("Event", "")))
+    monkeypatch.setattr(scheduler, "describe_article", AsyncMock(return_value=Description("Event")))
     monkeypatch.setattr(scheduler, "find_same_story", AsyncMock(return_value=None))
     monkeypatch.setattr(
         scheduler, "place_story", AsyncMock(return_value=Placement(None, "Thread", False))
@@ -110,13 +112,54 @@ async def test_irrelevant_article_not_sent_or_rechecked(repo, bot, llm, monkeypa
 async def test_outage_holds_articles_then_delivers(repo, bot, llm, monkeypatch):
     await add_user(repo)
     llm.side_effect = RelevanceUnavailable("402", outage=True)
-    await run(repo, bot, monkeypatch, scraped("https://e.com/1"), scraped("https://e.com/2"))
+    await run(repo, bot, monkeypatch, *[scraped(f"https://e.com/{i}") for i in range(20)])
     bot.send_message.assert_not_awaited()
-    assert llm.await_count == 1, "should stop calling the API for the rest of the cycle"
+    assert llm.await_count <= scheduler.ANALYSES_AT_ONCE, "no new calls in this cycle"
 
     llm.side_effect = all_topics
     await run(repo, bot, monkeypatch)
-    assert bot.send_message.await_count == 2
+    assert bot.send_message.await_count == 20
+
+
+async def test_articles_are_read_together_but_delivered_in_order(repo, bot, llm, monkeypatch):
+    await add_user(repo)
+    running = most = 0
+
+    async def check(article, topics):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        await asyncio.sleep(0.05 if article.url.endswith("/0") else 0.001)  # the first is slow
+        running -= 1
+        return all_topics(article, topics)
+
+    llm.side_effect = check
+    known = []
+    scheduler.describe_article.side_effect = lambda article, **_: Description(article.url)
+    scheduler.find_same_story.side_effect = lambda event, stories: known.append(
+        [e for _, e in stories]
+    )
+    await run(repo, bot, monkeypatch, *[scraped(f"https://e.com/{i}") for i in range(12)])
+    assert most == scheduler.ANALYSES_AT_ONCE
+    urls = [f"https://e.com/{i}" for i in range(12)]
+    assert known == [urls[:i] for i in range(12)], "each is compared with all before it"
+    assert all(url in m["text"] for url, m in zip(urls, sent(bot)))
+
+
+async def test_one_odd_answer_holds_only_its_article(repo, bot, llm, monkeypatch):
+    await add_user(repo)
+
+    def check(article, topics):
+        if article.url.endswith("/1"):
+            raise RelevanceUnavailable("unexpected answer", outage=False)
+        return all_topics(article, topics)
+
+    llm.side_effect = check
+    await run(repo, bot, monkeypatch, *[scraped(f"https://e.com/{i}") for i in range(4)])
+    assert bot.send_message.await_count == 3
+    llm.side_effect = all_topics
+    await run(repo, bot, monkeypatch)
+    assert "e.com/1" in sent(bot)[-1]["text"] and len(sent(bot)) == 4
 
 
 async def test_held_article_not_resent_to_users_already_served(repo, bot, llm, monkeypatch):
@@ -213,7 +256,7 @@ async def test_digest_lists_a_story_once_with_all_sources(repo, bot, llm, monkey
 
 async def test_unusable_description_still_delivers(repo, bot, llm, monkeypatch):
     await add_user(repo)
-    scheduler.describe_article.return_value = ("", "")
+    scheduler.describe_article.return_value = Description()
     await run(repo, bot, monkeypatch, scraped())
     assert bot.send_message.await_count == 1
     scheduler.find_same_story.assert_not_awaited()
@@ -341,7 +384,7 @@ async def test_blocked_user_digest_is_not_retried(repo, bot, llm, monkeypatch):
 @pytest.fixture
 def one_thread(llm):
     """All stories belong to one thread; titles that start with MAJOR are major."""
-    scheduler.describe_article.side_effect = lambda article: (article.title, "")
+    scheduler.describe_article.side_effect = lambda article, **_: Description(article.title)
 
     def place(event, threads):
         return Placement(threads[0].id if threads else None, "The War", event.startswith("MAJOR"))
@@ -577,3 +620,41 @@ async def test_updates_and_digests_are_translated(repo, bot, one_thread, monkeyp
     assert r"\[hy\] The War" in message["text"]
     assert message["text"].count(r"• \[hy\] Story") == 5
     assert scheduler.summarise_thread.await_args.args[1] == "Armenian"
+
+
+ARMENIAN = "Նոր կամուրջ է բացվել Գյումրիում"
+
+
+@pytest.mark.parametrize("readers,translate_to,original", [
+    ([["en", "ru"]], ["en"], False),
+    ([["hy"], ["en"]], ["en"], True),
+    ([["ru"], ["en"]], ["en", "ru"], False),
+    ([None], [], True),
+])
+async def test_articles_are_described_in_the_languages_of_their_readers(
+    repo, bot, llm, monkeypatch, readers, translate_to, original
+):
+    """...so that nothing has to be translated afterwards."""
+    translate = AsyncMock(side_effect=AssertionError("translated separately"))
+    monkeypatch.setattr(translation, "complete", translate)
+    for n, spoken in enumerate(readers, 1):
+        user, _ = await add_user(repo, n)
+        if spoken:
+            await repo.set_user_spoken(user.id, spoken)
+    texts = {code: (f"{t} title", f"{t} text.") for code, t in (("en", "Bridge"), ("ru", "Мост"))}
+    translations = {code: texts[code] for code in translate_to}
+    summary = f"{ARMENIAN}։" if original else texts[translate_to[0]][1]
+    scheduler.describe_article.return_value = Description("Event", summary, translations)
+
+    await run(repo, bot, monkeypatch, scraped(title=ARMENIAN, content=f"{ARMENIAN}։ " * 9))
+    assert scheduler.describe_article.await_args.kwargs == {
+        "translate_to": translate_to, "original": original
+    }
+    for message, spoken in zip(sent(bot), readers):
+        if spoken and spoken[0] != "hy":
+            title, text = texts[spoken[0]]
+            assert title in message["text"] and text.replace(".", "\\.") in message["text"]
+            assert "Translated from Armenian" in message["text"]
+        else:
+            assert message["text"].count(ARMENIAN) == 2 and "Translated" not in message["text"]
+    translate.assert_not_awaited()

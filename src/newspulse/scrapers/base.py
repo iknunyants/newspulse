@@ -59,19 +59,24 @@ _BODY_SELECTORS = (
 )
 
 
-async def _fetch_article_content(
-    client: httpx.AsyncClient, url: str, selectors: tuple[str, ...] = _BODY_SELECTORS
-) -> str:
-    """Fetch an article page and extract its main body text."""
+async def _fetch_page(client: httpx.AsyncClient, url: str) -> BeautifulSoup | None:
     async with _FETCH_SEMAPHORE:
         try:
             resp = await client.get(url, headers=HEADERS, timeout=20)
             resp.raise_for_status()
         except Exception as e:
             logger.debug("Failed to fetch article content from %s: %s", url, e)
-            return ""
+            return None
+    return BeautifulSoup(resp.text, "lxml")
 
-    soup = BeautifulSoup(resp.text, "lxml")
+
+async def _fetch_article_content(
+    client: httpx.AsyncClient, url: str, selectors: tuple[str, ...] = _BODY_SELECTORS
+) -> str:
+    """Fetch an article page and extract its main body text."""
+    soup = await _fetch_page(client, url)
+    if soup is None:
+        return ""
 
     for selector in selectors:
         el = soup.select_one(selector)
@@ -81,6 +86,15 @@ async def _fetch_article_content(
                 return text
 
     return ""
+
+
+async def _fetch_paragraphs(client: httpx.AsyncClient, url: str, selector: str) -> str:
+    """Fetch an article page and join the paragraphs that match the selector."""
+    soup = await _fetch_page(client, url)
+    if soup is None:
+        return ""
+    texts = [" ".join(p.get_text(" ", strip=True).split()) for p in soup.select(selector)]
+    return " ".join(t for t in texts if t and t != "This video can not be played")
 
 
 # Given article URLs, returns those already stored (their pages need no re-download)

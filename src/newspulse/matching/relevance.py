@@ -75,7 +75,9 @@ async def find_relevant_topics(article: Article, all_topics: list[Topic]) -> set
         "[2, 5], or [] if none match."
     )
     try:
-        text = await complete(prompt, model=settings.llm_model, temperature=0, max_tokens=256)
+        text = await complete(
+            prompt, purpose="relevance", model=settings.llm_model, temperature=0, max_tokens=256
+        )
     except LLMError as e:
         raise RelevanceUnavailable(str(e), outage=True) from e
     try:

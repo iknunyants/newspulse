@@ -31,17 +31,22 @@ def text_language(text: str) -> str | None:
     return language if counts[language] else None
 
 
+def translation_target(text: str, spoken: list[str]) -> str | None:
+    """Language to translate a text into for a user, or None if they can read it as it is."""
+    if not spoken or text_language(text) in (None, *spoken):
+        return None
+    return spoken[0]
+
+
 async def translate_texts(repo: Repository, texts: list[str], spoken: list[str]) -> dict[str, str]:
     """Translate the texts that are in none of the spoken languages into the first of them.
 
     Returns {text: translation}. Texts that need no translation are left out, and so are
     those that couldn't be translated: better the original than nothing.
     """
-    if not spoken:
+    foreign = [t for t in dict.fromkeys(texts) if translation_target(t, spoken)]
+    if not foreign:
         return {}
-    foreign = [
-        t for t in dict.fromkeys(texts) if text_language(t) not in (None, *spoken)
-    ]
     done = await repo.get_translations(foreign, spoken[0])
     missing = [t for t in foreign if t not in done]
     batches = [missing[i : i + _BATCH] for i in range(0, len(missing), _BATCH)]
@@ -64,7 +69,8 @@ async def _translate(texts: list[str], target: str) -> dict[str, str]:
     try:
         async with asyncio.timeout(_TIMEOUT):
             text = await complete(
-                prompt, model=settings.llm_model, temperature=0, max_tokens=500 * len(texts) + 500
+                prompt, purpose="translation", model=settings.llm_model, temperature=0,
+                max_tokens=500 * len(texts) + 500,
             )
         answer = parse_json(text)
         if not isinstance(answer, list) or len(answer) != len(texts):

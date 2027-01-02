@@ -5,7 +5,7 @@ import signal
 from newspulse.bot.app import create_app
 from newspulse.config import settings
 from newspulse.db.repository import Repository
-from newspulse.scheduler import setup_scheduler
+from newspulse.scheduler import save_llm_usage, setup_scheduler
 
 
 async def main() -> None:
@@ -46,6 +46,7 @@ async def main() -> None:
         await app.updater.stop()
         await app.stop()
 
+    await save_llm_usage(repo)
     await repo.close()
     logger.info("Goodbye.")
 

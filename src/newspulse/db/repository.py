@@ -8,6 +8,7 @@ import aiosqlite
 
 from newspulse.db.migrations import init_db
 from newspulse.db.models import Article, TelegramChannel, Thread, Topic, User
+from newspulse.llm_client import Usage
 
 
 class Repository:
@@ -613,6 +614,34 @@ class Repository:
             [(text, language, translation) for text, translation in translations.items()],
         )
         await self._commit()
+
+    # --- LLM usage ---
+
+    async def add_llm_usage(self, usage: dict[tuple[str, str], Usage]) -> None:
+        """Add to today's totals, given by (purpose, model)."""
+        await self._conn.executemany(
+            "INSERT INTO llm_usage (purpose, model, calls, prompt_tokens, completion_tokens, cost)"
+            " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(day, purpose, model) DO UPDATE SET"
+            " calls = calls + excluded.calls,"
+            " prompt_tokens = prompt_tokens + excluded.prompt_tokens,"
+            " completion_tokens = completion_tokens + excluded.completion_tokens,"
+            " cost = cost + excluded.cost",
+            [
+                (purpose, model, u.calls, u.prompt_tokens, u.completion_tokens, u.cost)
+                for (purpose, model), u in usage.items()
+            ],
+        )
+        await self._commit()
+
+    async def get_daily_llm_costs(self, days: int = 7) -> dict[str, float]:
+        """Average cost per day of each purpose in the last days, highest first."""
+        async with self._conn.execute(
+            "SELECT purpose, SUM(cost) / (SELECT julianday(date('now')) - julianday(MIN(day)) + 1"
+            "   FROM llm_usage WHERE day > date('now', :since)) AS daily "
+            "FROM llm_usage WHERE day > date('now', :since) GROUP BY purpose ORDER BY daily DESC",
+            {"since": f"-{days} days"},
+        ) as cur:
+            return {r["purpose"]: r["daily"] for r in await cur.fetchall()}
 
     # --- Sent messages ---
 

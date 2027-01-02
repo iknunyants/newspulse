@@ -63,7 +63,9 @@ async def propose_topic(
         '"covers": a JSON array with the numbers of the topics they already follow that the '
         "new one includes completely, or []."
     )
-    text = await complete(prompt, model=settings.llm_model_stories, temperature=0, max_tokens=600)
+    text = await complete(
+        prompt, purpose="new topic", model=settings.llm_model_stories, temperature=0, max_tokens=600
+    )
     try:
         answer = parse_json(text)
         name, scope = (" ".join(str(answer[k] or "").split()) for k in ("name", "scope"))
@@ -106,7 +108,8 @@ async def preview_topic(topic: Topic, articles: list[Article]) -> TopicPreview:
         f"match. If more than {MAX_CANDIDATES} match, return only the first {MAX_CANDIDATES}."
     )
     text = await complete(
-        prompt, model=settings.llm_model_stories, temperature=0, max_tokens=1000
+        prompt, purpose="new topic", model=settings.llm_model_stories, temperature=0,
+        max_tokens=1000,
     )
     try:
         found = [

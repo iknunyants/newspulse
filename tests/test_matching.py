@@ -59,14 +59,29 @@ async def test_relevance_failure_raises(answer, reply, outage):
 
 
 async def test_describe_article(answer):
-    answer('{"event": "A\\n happened.", "summary": " Ա. "}')
-    assert await stories.describe_article(article()) == ("A happened.", "Ա.")
+    fake = answer('{"event": "A\\n happened.", "summary": " Ա. "}')
+    assert await stories.describe_article(article()) == stories.Description("A happened.", "Ա.")
+    assert "title_" not in fake.await_args.args[0]
+
+
+async def test_describe_article_for_readers_of_other_languages(answer):
+    reply = '{"event": "E", "title_en": "T", "summary_en": "S", "title_ru": "Т", "summary_ru": ""}'
+    fake = answer(reply)
+    found = await stories.describe_article(article(), ["en", "ru"], original=False)
+    assert found == stories.Description("E", "S", {"en": ("T", "S")}), "no unusable Russian"
+    assert '"summary"' not in fake.await_args.args[0], "nobody needs the original language"
+
+    answer('{"event": "E", "summary": "Ա.", "title_en": "T", "summary_en": "S"}')
+    found = await stories.describe_article(article(), ["en"])
+    assert found == stories.Description("E", "Ա.", {"en": ("T", "S")})
 
 
 @pytest.mark.parametrize("reply", ["sorry", "[]", '{"event": "x"}'])
 async def test_unusable_description_is_empty(answer, reply):
-    answer(reply)
-    assert await stories.describe_article(article()) == ("", "")
+    for languages in ([], ["en"]):
+        answer(reply)
+        found = await stories.describe_article(article(), languages, original=not languages)
+        assert found == stories.Description()
 
 
 STORIES = [

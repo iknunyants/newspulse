@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 
 import feedparser
@@ -10,6 +11,7 @@ from newspulse.scrapers.base import (
     KnownUrls,
     ScrapedArticle,
     _fetch_article_content,
+    _fetch_paragraphs,
     no_known_urls,
 )
 
@@ -25,6 +27,10 @@ RSS_FEEDS = [
     ("Mediamax", "https://mediamax.am/am/index.rss"),
     ("APA", "https://en.apa.az/rss"),
 ]
+
+# Feeds that describe an article in one sentence only, and where its page has the text. The
+# general selectors don't suit them: on Al Jazeera's video pages they find another article.
+PAGE_PARAGRAPHS = {"BBC World": "article p", "Al Jazeera": ".wysiwyg p"}
 
 
 class RssScraper(BaseScraper):
@@ -54,6 +60,7 @@ class RssScraper(BaseScraper):
                 from bs4 import BeautifulSoup
 
                 summary = BeautifulSoup(summary, "lxml").get_text(separator=" ", strip=True)
+            summary = html.unescape(summary)  # Al Jazeera escapes its texts twice
             published_at = None
             if hasattr(entry, "published"):
                 published_at = entry.published
@@ -83,19 +90,17 @@ class RssScraper(BaseScraper):
                 logger.warning("RSS feed %s (%s) returned no articles.", feed_url, name)
             articles.extend(result)
 
-        # Fetch full article content for new articles with no/short content (title-only feeds)
+        # Fetch the text of new articles if the feed has none or only a teaser
         known = await self._known_urls([a.url for a in articles])
-        needs_content = [
-            (i, a) for i, a in enumerate(articles)
-            if len(a.content) < 50 and a.url not in known
-        ]
-        if needs_content:
-            fetched = await asyncio.gather(
-                *[_fetch_article_content(client, a.url) for _, a in needs_content],
-                return_exceptions=True,
-            )
-            for (idx, article), body in zip(needs_content, fetched):
-                if isinstance(body, str) and body:
-                    article.content = body
-
+        new = [a for a in articles if a.url not in known]
+        await asyncio.gather(*[self._add_text(client, a) for a in new], return_exceptions=True)
         return articles
+
+    @staticmethod
+    async def _add_text(client: httpx.AsyncClient, article: ScrapedArticle) -> None:
+        if selector := PAGE_PARAGRAPHS.get(article.source):
+            body = await _fetch_paragraphs(client, article.url, selector)
+            article.content = f"{article.content}\n{body}".strip()
+        elif len(article.content) < 50:
+            body = await _fetch_article_content(client, article.url)
+            article.content = body or article.content

@@ -47,7 +47,8 @@ def extract_summary(text: str, max_sentences: int = 2, max_chars: int = 700) -> 
     text = text.strip()
     if not text:
         return ""
-    sentences = re.split(r"(?<=[.!?։])\s+", text)
+    # The dot of an initial, as in "U.S.", doesn't end a sentence
+    sentences = re.split(r"(?<=[.!?։])(?<!\b[A-Z]\.)\s+", text)
     chosen = sentences[:max_sentences]
     result = _truncate(" ".join(chosen).strip(), max_chars)
     # Ensure it ends with punctuation (a colon is often typed for the Armenian full stop)
