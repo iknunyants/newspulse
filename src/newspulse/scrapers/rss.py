@@ -28,9 +28,10 @@ RSS_FEEDS = [
     ("APA", "https://en.apa.az/rss"),
 ]
 
-# Feeds that describe an article in one sentence only, and where its page has the text. The
-# general selectors don't suit them: on Al Jazeera's video pages they find another article.
-PAGE_PARAGRAPHS = {"BBC World": "article p", "Al Jazeera": ".wysiwyg p"}
+# Feeds that describe an article in one sentence or not at all, and where its page has the
+# text. The general selectors don't suit them: on Al Jazeera's video pages they find another
+# article, on APA's pages they take the whole menu.
+PAGE_PARAGRAPHS = {"BBC World": "article p", "Al Jazeera": ".wysiwyg p", "APA": ".texts p"}
 
 
 class RssScraper(BaseScraper):

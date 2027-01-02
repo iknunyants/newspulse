@@ -64,6 +64,17 @@ async def test_describe_article(answer):
     assert "title_" not in fake.await_args.args[0]
 
 
+@pytest.mark.parametrize("title,content,language", [
+    ("Erdoğan və Əliyev meet in Baku", "The presidents spoke.", "English"),
+    ("Կամուրջ", "Նոր կամուրջ է բացվել", "Armenian"),
+    ("🇦🇲 2027", "", "the language of the article"),
+])
+async def test_summary_language_is_named(answer, title, content, language):
+    fake = answer('{"event": "E", "summary": "S"}')
+    await stories.describe_article(article(title=title, content=content))
+    assert f"sentence summary in {language}." in fake.await_args.args[0]
+
+
 async def test_describe_article_for_readers_of_other_languages(answer):
     reply = '{"event": "E", "title_en": "T", "summary_en": "S", "title_ru": "Т", "summary_ru": ""}'
     fake = answer(reply)

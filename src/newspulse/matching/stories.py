@@ -11,7 +11,7 @@ from newspulse.config import settings
 from newspulse.db.models import Article
 from newspulse.llm_client import TRUST_THE_TEXT, complete, parse_json
 from newspulse.matching.relevance import article_prompt
-from newspulse.translation import ENGLISH_NAMES
+from newspulse.translation import ENGLISH_NAMES, text_language
 
 logger = logging.getLogger(__name__)
 
@@ -48,9 +48,10 @@ async def describe_article(
     ]
     original = original or not translate_to
     if original:
-        keys.append(
-            '"summary": a concise 2-3 sentence summary in the same language as the article.'
-        )
+        # Named, because the LLM can take an English article about Turkey for a Turkish one
+        code = text_language(f"{article.title} {article.content}")
+        language = ENGLISH_NAMES.get(code, "the language of the article")
+        keys.append(f'"summary": a concise 2-3 sentence summary in {language}.')
     for code in translate_to:
         language = ENGLISH_NAMES[code]
         keys += [
